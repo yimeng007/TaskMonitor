@@ -8,7 +8,7 @@
              xmlns:fluent="clr-namespace:FluentWpfCore.Controls;assembly=FluentWpfCore"
              Background="Transparent">
 
-    <ikw:SimpleStackPanel Spacing="12">
+    <ikw:SimpleStackPanel Spacing="8">
 
         <!-- Header: metric icon (same glyph as the settings nav item) + GPU label +
              pin slot (DetailWindow parks its pin toggle here, right of the title,
@@ -26,8 +26,10 @@
                        HorizontalAlignment="Right" VerticalAlignment="Center" />
         </Grid>
 
-        <!-- Headline GPU utilization history (per the 显示方式 setting) area chart -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0,4" Height="124">
+        <!-- Headline GPU utilization history (per the 显示方式 setting) area chart.
+             说明放在下方 GPU 标签上（2026-11-26）：曲线自己的悬停已有「N 秒前：x%」自绘提示，
+             再挂 ToolTip 会与之叠在一起互相遮挡。 -->
+        <Border Background="Transparent" BorderThickness="0" Padding="0" Height="124">
             <local:UsageHistoryChart x:Name="GpuHistoryChart" Background="Transparent" />
         </Border>
 
@@ -45,6 +47,7 @@
              ItemsSource only rebinds when the adapter SET changes and the selected tab
              survives every 1s tick. -->
         <TabControl x:Name="GpuTabs" Background="Transparent" BorderThickness="0"
+                    ToolTip="切换标签只改下方明细；曲线按「设置 → GPU → 显示方式」显示（平均 / 最高 / 特定 GPU）"
                     Style="{DynamicResource TabControlPivotStyle}">
             <TabControl.Resources>
                 <sys:Double x:Key="PivotHeaderItemFontSize">13</sys:Double>
@@ -66,7 +69,7 @@
                     <!-- NOTE: net48's Run.Text is NOT a dependency property (bindable only
                          on .NET Core 3.0+), so label:value rows are two TextBlocks, not
                          Runs — a binding on a Run crashes InitializeComponent. -->
-                    <ikw:SimpleStackPanel Spacing="8" Margin="0,10,0,2">
+                    <ikw:SimpleStackPanel Spacing="8">
                         <!-- Row 1 (full width): 名称 adapter description -->
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -74,7 +77,7 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0" Text="名称：" FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="厂商与型号（显卡驱动上报的适配器名）" />
                             <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12"
                                        TextTrimming="CharacterEllipsis" />
                         </Grid>
@@ -86,33 +89,92 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="利用率：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="GPU 引擎忙于执行的时间占比（取最忙引擎，与任务管理器同源）" />
                                 <TextBlock Text="{Binding UtilPercent, StringFormat={}{0:F0}%}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="温度：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="显卡核心温度，由驱动上报（DXCore；老卡走 NVML）" />
                                 <TextBlock Text="{Binding TemperatureText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
-                        <!-- Row 3: 负载类型 (dominant engine this tick, e.g. "3D"; dash while idle) -->
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="负载类型：" FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                            <TextBlock Text="{Binding TopEngineText}" FontSize="12" />
-                        </StackPanel>
-                        <!-- Row 4: 专用 GPU 内存 (resident / cap, Taskmgr's rounded total) -->
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="专用 GPU 内存：" FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                            <TextBlock Text="{Binding DedicatedText}" FontSize="12" />
-                        </StackPanel>
-                        <!-- Row 5: 共享 GPU 内存 (resident / SharedSystemMemory) -->
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="共享 GPU 内存：" FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                            <TextBlock Text="{Binding SharedText}" FontSize="12" />
-                        </StackPanel>
+                        <!-- Row 2.5: 功耗 | 负载类型（2026-11-24）
+                             左列功耗（与「利用率」对齐）、右列负载类型（与「温度」对齐），
+                             两格都占满，不留空位。功耗由 NVML 读 N 卡，读不到显示两个短横。 -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                <TextBlock Text="功耗：" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="整卡功耗（NVML 读 N 卡）；A 卡与核显不显示" />
+                                <TextBlock Text="{Binding PowerText}" FontSize="12" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <TextBlock Text="负载类型：" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="本拍最忙的 GPU 引擎（3D / Copy / Video 等），空闲时显示占位" />
+                                <TextBlock Text="{Binding TopEngineText}" FontSize="12" />
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Row 2.6（2026-11-24 加）：风扇转速 | 显存带宽利用率（NVML） -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                <TextBlock Text="风扇：" FontSize="12"
+                                           ToolTip="风扇转速百分比。支持零风扇停转的显卡在空闲时会显示 0%（风扇不转属正常）"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="{Binding FanText}" FontSize="12" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                <TextBlock Text="显存带宽：" FontSize="12"
+                                           ToolTip="显存控制器占用率，近似反映显存带宽使用情况；100% 说明可能受显存带宽限制"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Text="{Binding MemUtilText}" FontSize="12" />
+                            </StackPanel>
+                        </Grid>
+                        <!-- Row 4/5: 专用 / 共享 GPU 内存。照任务管理器的形态：
+                             左边标签、中间一条占用横条、右边「已用 / 总量」（2026-11-23 加） -->
+                        <Grid Margin="0,2,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="专用 GPU 内存" FontSize="12"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="显卡独享的显存（GDDR/HBM），游戏与渲染主要吃这块" />
+                            <Grid Grid.Column="1" Margin="8,0,10,0" VerticalAlignment="Center">
+                                <local:MemoryCompositionBar x:Name="DedicatedBar" Height="10" Values="{Binding DedicatedBar}"
+                                                              Label="{Binding DedicatedPercentText}" />
+                            </Grid>
+                            <TextBlock Grid.Column="2" Text="{Binding DedicatedText}" FontSize="12"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+                        <Grid Margin="0,2,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="共享 GPU 内存" FontSize="12"
+                                       VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="系统内存中可被 GPU 借用的部分（上限约为物理内存的一半）" />
+                            <Grid Grid.Column="1" Margin="8,0,10,0" VerticalAlignment="Center">
+                                <local:MemoryCompositionBar x:Name="SharedBar" Height="10" Values="{Binding SharedBar}"
+                                                              Label="{Binding SharedPercentText}" />
+                            </Grid>
+                            <TextBlock Grid.Column="2" Text="{Binding SharedText}" FontSize="12"
+                                       VerticalAlignment="Center" />
+                        </Grid>
                     </ikw:SimpleStackPanel>
                 </DataTemplate>
             </TabControl.ContentTemplate>
@@ -128,15 +190,15 @@
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="96" />
-                        <ColumnDefinition Width="56" />
+                        <ColumnDefinition Width="102" />
+                        <ColumnDefinition Width="46" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0" Text="高占用进程" FontSize="12"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <TextBlock Grid.Column="1" Text="负载类型" FontSize="12" TextAlignment="Right"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="本拍最忙的 GPU 引擎（3D / Copy / Video / Compute 等）" />
                     <TextBlock Grid.Column="2" Text="用量" FontSize="12" TextAlignment="Right"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="该进程本拍占用的 GPU 百分比（取最忙引擎）" />
                 </Grid>
                 <!-- Fixed height so the window (SizeToContent=Height) stays stable across
                      ticks; fits the top-8 rows without scrolling. TouchDragScrollViewer:
@@ -152,12 +214,12 @@
                     <ItemsControl x:Name="GpuProcessList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Grid Margin="0,5">
+                                <Grid Margin="0,5,2,5">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="96" />
-                                        <ColumnDefinition Width="56" />
+                                        <ColumnDefinition Width="102" />
+                                        <ColumnDefinition Width="46" />
                                     </Grid.ColumnDefinitions>
                                     <Image Grid.Column="0" Source="{Binding Icon}"
                                            Width="16" Height="16" VerticalAlignment="Center" Margin="0,0,8,0"

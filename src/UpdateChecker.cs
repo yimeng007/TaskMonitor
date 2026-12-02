@@ -79,6 +79,47 @@ namespace task_monitor
             QueueCheck(config, saveConfig, canRetry: true);
         }
 
+        // 手动「立即检查」：不看开关，结果通过回调报告（"new" / "latest" / "error:…"）。
+        public static void CheckNowAsync(AppSettings config, Action saveConfig, Action<string> report)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                bool github = string.Equals(config.UpdateSource, "github", StringComparison.OrdinalIgnoreCase);
+                string source = github ? "github" : "cnb";
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    string latestTag = github ? FetchGithubLatestTag() : FetchCnbLatestTag();
+                    if (string.IsNullOrEmpty(latestTag))
+                    {
+                        report?.Invoke("error:没从 " + source + " 找到版本号（页面结构可能变了）");
+                        return;
+                    }
+                    if (!Version.TryParse(latestTag.TrimStart('v', 'V'), out Version latest))
+                    {
+                        report?.Invoke("error:版本号「" + latestTag + "」无法解析");
+                        return;
+                    }
+                    if (latest <= VersionInfo.CurrentVersion)
+                    {
+                        Logger.Info($"更新检测（手动）：已是最新（当前 {VersionInfo.Current}，{source} latest {latestTag}）");
+                        report?.Invoke("latest");
+                        return;
+                    }
+                    Logger.Info($"更新检测（手动）：发现新版本 {latestTag}（当前 {VersionInfo.Current}，源 {source}）");
+                    var dispatcher = Application.Current?.Dispatcher;
+                    if (dispatcher != null && !dispatcher.HasShutdownStarted)
+                        dispatcher.BeginInvoke(new Action(() => ShowPrompt(config, saveConfig, github, latestTag)));
+                    report?.Invoke("new");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"更新检测（手动）：{source} 源访问失败", ex);
+                    report?.Invoke("error:" + ex.Message);
+                }
+            });
+        }
+
         private static void QueueCheck(AppSettings config, Action saveConfig, bool canRetry)
         {
             ThreadPool.QueueUserWorkItem(_ => CheckOnPoolThread(config, saveConfig, canRetry));

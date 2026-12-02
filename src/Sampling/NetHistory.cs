@@ -87,6 +87,10 @@ namespace task_monitor
         }
 
         /// <summary>写回历史：先排序裁剪，再原子替换。失败只记日志，不影响调用方。</summary>
+        private static readonly DataContractJsonSerializer Ser =
+            new DataContractJsonSerializer(typeof(NetHistoryFile));
+        private static readonly object SerLock = new object();
+
         public static void Save(string path, IEnumerable<NetMonthRecord> months, int keepMonths)
         {
             if (string.IsNullOrEmpty(path)) return;
@@ -96,8 +100,8 @@ namespace task_monitor
                 string tmp = path + ".tmp";
                 using (var stream = File.Create(tmp))
                 {
-                    var ser = new DataContractJsonSerializer(typeof(NetHistoryFile));
-                    ser.WriteObject(stream, file);
+                    // 序列化器只建一次（2026-11-26）：每次 new 都要重建类型元数据，实测占几毫秒
+                    lock (SerLock) Ser.WriteObject(stream, file);
                 }
                 if (File.Exists(path)) File.Replace(tmp, path, null);
                 else File.Move(tmp, path);

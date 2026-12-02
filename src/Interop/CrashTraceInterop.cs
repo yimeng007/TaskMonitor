@@ -517,14 +517,55 @@ namespace task_monitor
             catch { return null; }
         }
 
-        private static void Append(string text)        {
+        /// <summary>native-crash.log 的体积上限（2026-11-26 加）：超过就只留最后一段。</summary>
+        private const long MaxLogBytes = 2 * 1024 * 1024;      // 2 MB
+        private const int KeepTailBytes = 256 * 1024;          // 裁剪后保留最近 256 KB
+
+        private static void Append(string text)
+        {
             try
             {
                 string dir = Path.GetDirectoryName(_path);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                TrimIfTooLarge();
                 File.AppendAllText(_path, text, Encoding.UTF8);
             }
             catch { /* the disk may be exactly what is broken */ }
         }
+
+        /// <summary>
+        /// 超限就把文件裁成"最近 256 KB + 一行说明"，避免反复崩溃把日志写到几百 MB。
+        /// 只保留尾部：越新的记录越有用，且不必滚动多个文件（用户只看到一个 log）。
+        /// </summary>
+        private static void TrimIfTooLarge()
+        {
+            try
+            {
+                var info = new FileInfo(_path);
+                if (!info.Exists || info.Length <= MaxLogBytes) return;
+
+                byte[] all = File.ReadAllBytes(_path);
+                int keep = Math.Min(KeepTailBytes, all.Length);
+                var tail = new byte[keep];
+                Array.Copy(all, all.Length - keep, tail, 0, keep);
+
+                // 从行首开始，避免第一行是半条记录
+                int start = 0;
+                while (start < tail.Length && tail[start] != (byte)10) start++;
+                if (start < tail.Length) start++;
+
+                string header = "[已裁剪] native-crash.log 超过 " + (MaxLogBytes / 1024 / 1024) + " MB，" +
+                                "仅保留最近 " + (keep / 1024) + " KB（" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "）" + Environment.NewLine;
+                using (var fs = new FileStream(_path, FileMode.Create, FileAccess.Write, FileShare.Read))
+                using (var sw = new StreamWriter(fs, Encoding.UTF8))
+                {
+                    sw.Write(header);
+                    sw.Flush();
+                    fs.Write(tail, start, tail.Length - start);
+                }
+            }
+            catch { /* 裁剪失败也不能影响记录崩溃本身 */ }
+        }
+        
     }
 }

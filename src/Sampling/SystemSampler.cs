@@ -22,6 +22,12 @@ namespace task_monitor
         public string CpuName = "Unknown CPU";
         public uint CpuMhz;                  // base frequency from registry
         public uint CpuCurrentMhz;           // live clock (averaged), for the CPU footer
+        // CPU 静态规格与中断/DPC（2026-11-24 加）：规格来自 WMI（只读一次），中断/DPC 来自 PDH
+        public string CpuSpecText = "";
+        public string CpuCacheText = "";
+        public bool CpuInterruptValid;
+        public double CpuInterruptPct;
+        public double CpuDpcPct;
         public uint NumLogicalProcessors;
 
         // System summary (CPU detail footer)
@@ -49,11 +55,23 @@ namespace task_monitor
         public double UsedRamGb;
         public double[] RamHistory = Array.Empty<double>();   // recent overall RAM% for the graph
         public MemoryDetail MemoryDetail;   // Task Manager memory breakdown (in-use/compressed/committed/cached/pools)
+        // 内存静态规格 + 页面文件（2026-11-24 加）
+        public string RamSpecText = "";
+        public double RamHardwareReservedGb;
+        public double RamPagefileUsedGb;
+        public double RamPagefileTotalGb;
 
         // Network (the selected adapter's real per-second up/down rate — 自动 by default,
         // the max-traffic Up adapter; or the pinned 适配器 pick, falling back to 自动
         // while it's gone)
         public long NetUpBytesPerSec;        // upload (bytes/s)
+        // 网络健康（2026-11-24 加）：丢包/错误累计、TCP 连接数、网关/DNS
+        public bool NetStatsValid;
+        public long NetDiscards;
+        public long NetErrors;
+        public int NetTcpConnections = -1;
+        public string NetGateway = "";
+        public string NetDns = "";
         public long NetDownBytesPerSec;      // download (bytes/s)
         public string NetAdapterName = "";   // Description of the selected adapter (for the popup)
         public long[] NetUpHistory = Array.Empty<long>();    // 60-tick rolling upload rate (oldest→newest), for the popup's bidirectional chart
@@ -69,7 +87,12 @@ namespace task_monitor
         // the detail view's tabs bind once and keep their selection.
         public double DiskPercent;             // 0–100, headline utilization (MetricDisplayMode)
         public double[] DiskHistory = Array.Empty<double>(); // 60-tick rolling headline (oldest→newest)
+        // 每盘历史（与 Disks 同序，2026-11-23）：详情页可切到单盘曲线
+        public int[] DiskHistoryIndices = Array.Empty<int>();
+        public double[][] DiskHistories = Array.Empty<double[]>();
         public List<DiskInfo> Disks = new List<DiskInfo>();
+        // 被隐藏的外接（USB）设备数量（2026-11-24）
+        public int DiskExternalHidden;
 
         // GPU (per-adapter, Task Manager style — DXCore QueryState deltas; on Win10 the
         // utilization/names may fall back to the per-process PDH engine map, see
@@ -242,6 +265,9 @@ namespace task_monitor
         // default; a null/empty address = the conventional default
         // (ClashSampler.DefaultAddress, substituted at the per-tick hand-off — a stock
         // core works with zero setup).
+        /// <summary>界面当前的采样间隔（由 SamplingController 写入，Sample 里同步给 ClashSampler）。</summary>
+        public volatile int SampleIntervalMs = 1000;
+
         private volatile bool _clashEnabled = true;
         private volatile string _clashApiAddress;
         private volatile string _clashApiSecret;
@@ -279,6 +305,9 @@ namespace task_monitor
             bool netStopped = _netInfo.Shutdown();
             bool clashStopped = _clash.Shutdown();
             _gpu.Shutdown();
+            // B14（评审）：PDH 查询（中断/DPC、按进程 GPU）原来只开不关，退出时统一释放。
+            _procGpu.Release();
+            CpuInterrupt.Release();
             return released && netStopped && clashStopped;
         }
 
@@ -288,7 +317,40 @@ namespace task_monitor
         // call returns. Nothing in the log said WHICH call, so every step is timed here and
         // only a step over the threshold logs — the per-tick path stays silent (gotcha §5),
         // while the next occurrence names the blocking call and its duration.
+        // 超过这个时间就记一条 WARN（默认值；实际按下方分步阈值表取，2026-11-23）
         private const int SlowStepMs = 150;
+
+        // 分步阈值：每个采样步骤的正常耗时差几十倍，共用一个 150ms 会两头不准 ——
+        // 内存(<1ms)卡到 100ms 也不报，进程枚举(80ms 正常)稍一波动就报。
+        // 取值原则：正常值的 5~10 倍。回测依据见 资料/03-技术资料/采样慢步骤阈值-建议与依据.md
+        private static readonly Dictionary<string, int> SlowStepLimits =
+            new Dictionary<string, int>(StringComparer.Ordinal)
+            {
+                ["内存(GlobalMemoryStatusEx)"] = 20,
+                ["CPU(PDH)"] = 100,
+                ["系统摘要(注册表/NTQSI)"] = 50,
+                ["内存明细(NTQSI class-2/80)"] = 50,
+                ["网络速率(GetIfTable2)"] = 300,
+                ["GPU(DXCore QueryState)"] = 80,
+                ["磁盘(IOCTL_DISK_PERFORMANCE)"] = 300,
+                ["进程 GPU(PDH)"] = 150,
+                ["进程网络(SRUM 实时 API)"] = 150,
+                ["进程枚举(NtQuerySystemInformation)"] = 300,
+                ["服务名刷新(EnumServicesStatusExW)"] = 300,
+            };
+
+        // 启动后 5 秒内的慢步骤不记 WARN：首次 DXCore 枚举（14 个引擎）、
+        // PDH 首次收集、服务枚举都在这一窗口，实测 GPU 可到 1206ms，属冷启动开销（2026-11-24）。
+        private static readonly System.Diagnostics.Stopwatch _sinceProcessStart =
+            System.Diagnostics.Stopwatch.StartNew();
+        private static readonly long SlowWarnWarmupTicks =
+            System.Diagnostics.Stopwatch.Frequency * 5L;
+
+        internal static bool InWarmup => _sinceProcessStart.ElapsedTicks < SlowWarnWarmupTicks;
+
+        /// <summary>该步骤的慢阈值；表里没有的走默认 150ms。</summary>
+        private static int SlowLimitFor(string what)
+            => SlowStepLimits.TryGetValue(what, out int ms) ? ms : SlowStepMs;
 
         private static T Timed<T>(string what, Func<T> step)
         {
@@ -296,7 +358,7 @@ namespace task_monitor
             long t0 = Stopwatch.GetTimestamp();
             T result = step();
             long ms = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
-            if (ms >= SlowStepMs) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+            if (ms >= SlowLimitFor(what) && !InWarmup) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
             return result;
         }
 
@@ -306,11 +368,28 @@ namespace task_monitor
             long t0 = Stopwatch.GetTimestamp();
             step();
             long ms = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
-            if (ms >= SlowStepMs) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+            if (ms >= SlowLimitFor(what) && !InWarmup) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
         }
 
         public SystemSnapshot Sample()
         {
+#if VMSTALL
+            // ===== 仅 VM 测试包（-p:DefineConstants=VMSTALL），正式包不含这段 =====
+            // 目的：可控地制造"采样线程停滞"，验证看门狗的「停滞 + 停滞栈」链路（gotcha §43）。
+            // 触发：exe 目录放一个 stall.flag，下一拍睡 15 秒并删掉它。
+            try
+            {
+                string flag = System.IO.Path.Combine(AppContext.BaseDirectory, "stall.flag");
+                if (System.IO.File.Exists(flag))
+                {
+                    System.IO.File.Delete(flag);
+                    Logger.Warn("【VMSTALL】检测到 stall.flag —— 采样线程故意睡 15 秒（验证停滞取证）");
+                    System.Threading.Thread.Sleep(15000);
+                    Logger.Warn("【VMSTALL】故意停滞结束");
+                }
+            }
+            catch { }
+#endif
             int mask = _enabledMask;         // one volatile read, consistent for the tick
             bool mergeByPath = _mergeByPath; // same — one read; feeds all three per-process samplers
             int prev = _lastMask;
@@ -358,6 +437,16 @@ namespace task_monitor
                     snapshot.CpuName = cpu.CpuName;
                     snapshot.CpuMhz = cpu.CpuMhz;
                     snapshot.CpuCurrentMhz = summary.CurrentMhz;
+                    snapshot.CpuSpecText = CpuSpec.SpecText;
+                    snapshot.CpuCacheText = CpuSpec.CacheText;
+                    if (CpuInterrupt.TryRead(out double irqPct, out double dpcPct))
+                    {
+                        snapshot.CpuInterruptValid = true;
+                        snapshot.CpuInterruptPct = irqPct;
+                        snapshot.CpuDpcPct = dpcPct;
+                    }
+                    // 失败告警交给 CpuInterrupt 自己判（连续 12 拍才报）：PDH 首拍必然失败，
+                    // 在这里报警会变成假警报。
                     snapshot.NumLogicalProcessors = cpu.NumLogicalProcessors;
                     // System summary (clock + uptime from the summary sampler; process/thread/
                     // handle totals from the per-process enumeration)
@@ -382,6 +471,10 @@ namespace task_monitor
                     snapshot.TotalRamGb = ram.TotalRamGb;
                     snapshot.UsedRamGb = ram.UsedRamGb;
                     snapshot.RamHistory = ram.RamHistory;
+                    snapshot.RamSpecText = MemorySpec.SpecText;
+                    snapshot.RamHardwareReservedGb = MemorySpec.HardwareReservedGb;
+                    snapshot.RamPagefileTotalGb = MemorySpec.PagefileTotalGb;
+                    snapshot.RamPagefileUsedGb = MemorySpec.PagefileUsedGb();
                     snapshot.MemoryDetail = memDetail;
                     snapshot.TopMemoryProcesses = proc.TopMemoryProcesses;
                 }
@@ -390,6 +483,17 @@ namespace task_monitor
             if (netOn)
             {
                 var (netUp, netDown, netAdapter, netUpHist, netDownHist) = Timed("网络速率(GetIfTable2)", () => _net.Sample(_netAdapterId));
+                // 网络健康（2026-11-24）：丢包/错误累计、TCP 连接数、网关/DNS
+                if (NetHealth.TryReadIpStats(out long discards, out long errors))
+                {
+                    snapshot.NetStatsValid = true;
+                    snapshot.NetDiscards = discards;
+                    snapshot.NetErrors = errors;
+                }
+                snapshot.NetTcpConnections = NetHealth.TcpConnectionCount();
+                NetHealth.ReadGatewayAndDns(out string gw, out string dns);
+                snapshot.NetGateway = gw;
+                snapshot.NetDns = dns;
                 // Hand the Clash/Mihomo endpoint to the controller poller (cheap volatile
                 // writes; its background thread retargets on change) — the integration off
                 // → null (the poll thread idles); an unset address → the conventional
@@ -400,6 +504,7 @@ namespace task_monitor
                     !_clashEnabled ? null
                     : string.IsNullOrWhiteSpace(_clashApiAddress) ? ClashSampler.DefaultAddress
                     : _clashApiAddress, _clashApiSecret);
+                _clash.SetPollInterval(SampleIntervalMs);   // 代理流量与界面同节奏（2026-12-02）
                 // The network sampler's SRUM records carry only a PID; hand it the walk's
                 // PID→ImageName map so it can name processes (incl. PPL-protected ones it can't
                 // OpenProcess) without enumerating processes itself.
@@ -444,6 +549,9 @@ namespace task_monitor
                     snapshot.DiskPercent = disk.HeadlinePercent;
                     snapshot.DiskHistory = disk.History;
                     snapshot.Disks = disk.Disks;
+                    snapshot.DiskExternalHidden = disk.HiddenExternalCount;
+                    snapshot.DiskHistoryIndices = disk.DiskIndices ?? Array.Empty<int>();
+                    snapshot.DiskHistories = disk.DiskHistories ?? Array.Empty<double[]>();
                     snapshot.TopDiskProcesses = proc.TopDiskProcesses;
                 }
             }
@@ -489,5 +597,9 @@ namespace task_monitor
         /// is the sole entry point that can trigger the location-sensitive wlanapi path.
         /// Thread-safe (one volatile write).</summary>
         public void RequestWifiDetails() => _netInfo.RequestWifiDetails();
+
+        /// <summary>网络详情页打开时催一次公网 IP / 延迟探测（2026-11-29，三态行要跟紧）。</summary>
+        public void RequestImmediateRefresh(string source) => _netInfo.RequestImmediateRefresh(source);
+
     }
 }

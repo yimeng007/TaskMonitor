@@ -22,6 +22,7 @@ namespace task_monitor
 
         public string ConnectionType;   // "WLAN" / "有线" / an enum name (Ppp…) / null = 未连接
         public string Ssid;             // Wi-Fi only, else null
+        public int WifiSignalQuality;   // 0–100（Wi-Fi 专属；0 = 无无线/未知）
         public string WifiStandard;     // e.g. "Wi-Fi 6 (802.11ax)" — Wi-Fi only
         public string WifiBand;         // "2.4 GHz" / "5 GHz" / "6 GHz" — Wi-Fi only
         public string WifiChannelWidth; // e.g. "80 MHz" — Wi-Fi only (6 GHz width: not parsed)
@@ -36,7 +37,7 @@ namespace task_monitor
         public long GatewayRttMs = -1;  // ICMP RTT to the default gateway ("本地延迟")
         public long PublicRttMs = -1;   // ICMP RTT to the public probe ("公网延迟")
         // 本次探测失败、显示的是**上一次有效值**时为 true（UI 加 "~" 前缀提示"可能不是最新"）。
-        // 以前一次超时就直接显示 "—"，延迟线看上去忽有忽无（2026-11-16 用户反馈）。
+        // 以前一次超时就直接显示 "—"，延迟线看上去忽有忽无（2026-11-16 反馈）。
         public bool GatewayRttStale;
         public bool PublicRttStale;
         // 延迟是**TCP 握手**量出来的（ICMP 被拦、从未成功过时才启用）→ UI 显示 "≈44 ms"，
@@ -57,25 +58,11 @@ namespace task_monitor
         public NetInfo ShallowCopy() => (NetInfo)MemberwiseClone();
     }
 
-    /// <summary>
-    /// Samples the Network panel's connection-info band: connection type, negotiated link
-    /// rate, Wi-Fi SSID/standard/band/channel-width (wlanapi.dll via <see cref="WlanInterop"/>),
-    /// local IP, default-gateway and public ICMP latency, and the public IP (an HTTP lookup,
-    /// refreshed every <see cref="PublicIpRefreshMinutes"/> min, retried after
-    /// <see cref="PublicIpRetrySeconds"/> s on failure, and re-fetched immediately when the
-    /// selected adapter changes; the lookup AND the public ICMP latency probe can be
-    /// switched off entirely in 设置 → 采样项目 → 网络 → 公网 IP — <see cref="PublicIpLookupEnabled"/>).
-    ///
-    /// None of this may run on the taskbar STA thread: each ICMP ping can block up to
-    /// <see cref="PingTimeoutMs"/>, the HTTP lookup up to <see cref="HttpTimeoutMs"/> per
-    /// endpoint, and even the WLAN query is an RPC to wlansvc. So everything happens on a
-    /// dedicated background thread at ~1 Hz and the result is published as a volatile
-    /// <see cref="NetInfo"/> swap (the same pattern as ProcessNetSampler's SRUM callback
-    /// thread). <see cref="Sample"/> — called from SystemSampler's per-second tick — is a
-    /// single volatile read. The adapter to inspect is handed over by SystemSampler each
-    /// tick (NetSampler's cached selection). The poll thread never throws and never dies —
-    /// a failed cycle just leaves the previous values in place for one more second.
-    /// </summary>
+    /// <summary>网络页连接信息带的采样：连接类型、链路速率、Wi-Fi 名称/标准/频段/带宽
+    /// （wlanapi）、本机 IP、网关、公网延迟与公网 IP（可整体关闭）。
+    /// 全部在独立后台线程按 ~1Hz 跑 —— ICMP 与 HTTP 都可能阻塞数秒，不能占任务栏 STA 线程；
+    /// 结果以 volatile 快照发布，<see cref="Sample"/> 只是一次读取。线程永不抛、永不死，
+    /// 失败的一拍沿用上一拍的值。</summary>
     internal sealed class NetInfoSampler
     {
         // Public latency probe target — an ICMP ping to www.baidu.com: fast and
@@ -83,19 +70,22 @@ namespace task_monitor
         // nearest node and the resolution happens inside Ping.Send, on this background
         // thread (never the taskbar STA). This is the one-line calibration point for
         // the 公网延迟 number.
-        private const string PublicProbeHost = "www.baidu.com";
+        // 公网延迟探测目标（2026-11-29 要求）：**降级链**，而不是死磕一个域名。
+        // 顺序原则：国内必达 → 国内另一家 CDN（路径不同）→ 纯 IP（绕开"域名解析坏了"）。
+        // 补充：挂着代理时也可用境外站点（若代理只对特定域名生效，用国内站更容易命中"真出口延迟"）。
+        private static readonly string[] PublicProbeHosts =
+        {
+            "www.baidu.com",     // 国内、延迟低、几乎必达
+            "www.qq.com",        // 另一家 CDN，路由不同
+            "223.5.5.5",         // 阿里 DNS，纯 IP —— 不经 DNS，专治"解析坏了"
+        };
 
-        // Public-IP lookup endpoints, tried in order; each answers with the caller's public
-        // address as a short plain-text body (IPv4-oriented — a v6 literal doesn't match the
-        // extraction regex and the next endpoint is tried).
-        // 顺序按 2026-11-13 实测（带系统代理 / 直连各 3 次）排：
-        // icanhazip 代理下 0.61s、直连 0.74s，两条路径都通，最稳；
-        // cip.cc 直连 0.20s、代理 1.39s，且响应体自带「地址 / 运营商」，排第二兼顾速度与地区；
-        // ipify 直连不通、代理 2.35s，只作最后兜底。
-        // **两套端点，按是否经代理切换**（2026-11-17 全量实测，见「本地待记录」）：
-        //   经代理 → 国外端点。国内站点会被「智能分流」直接放行，返回的仍是直连 IP（误导）。
-        //   未代理 → 国内端点。国外端点在国内多数不通。
-        // 括号里是实测延迟（同一台机器、同一时刻，走本机代理 / 直连）。
+        // 上一次探通的目标（探通就固定用它，避免每拍都从第一个试起）
+        private string _pubHostChosen;
+
+        // 公网 IP 回显端点：响应体就是纯文本 IP（v6 字面量不匹配提取正则，会换下一个）。
+        // 两套按"是否经代理"切换：经代理用国外端点（国内站会被智能分流放行、返回直连 IP），
+        // 直连用国内端点（国外端点在境内多数不通）。数组顺序即实测由快到慢。
         private static readonly string[] PublicIpEndpointsProxied =
         {
             "https://ipv4.icanhazip.com",      // 0.30s 纯文本
@@ -219,6 +209,7 @@ namespace task_monitor
         private IntPtr _wlan;               // WLAN client handle; Zero except inside TryQueryWifiLive
         private bool _wlanUnavailable;      // wlanapi.dll missing (Server Core) → never retry
         private string _adapterId;          // last-seen adapter Id (a change re-fetches the public IP)
+        private string _lastLocalIp;        // 上一次的本地 IP —— 变了说明换了网段（换路由器/换热点）
         private string _publicIp;           // last successful lookup (kept across later failures)
         private string _publicIpV6;         // same, IPv6
         private long _publicIpNextTryMs;    // Stopwatch-ms timestamp of the next allowed lookup
@@ -240,7 +231,10 @@ namespace task_monitor
             public long RefreshedAtMs;                   // Stopwatch-ms of the query
         }
         private WifiCache _wifiCache;
-        private const long WifiCacheTimeoutMs = 5 * 60_000L;  // same-adapter roam staleness backstop
+        // 2026-11-30 反馈：同一网卡换 WiFi（SSID 变了）名称不变 —— 原来缓存 5 分钟。
+        // 缩短到 60 秒；点「刷新」还会强制作废（见 RequestImmediateRefresh）。
+        private const long WifiCacheTimeoutMs = 60_000L;
+        private long _lastRefreshLogMs;                 // 催探测日志去重（800ms 窗口）
         private volatile bool _wifiDetailsRequested;     // UI thread sets; poll thread reads-and-clears
 
         /// <summary>唯一实例：面板上的「立即刷新」按钮要用它（见 <see cref="RequestImmediateRefresh"/>）。</summary>
@@ -255,13 +249,24 @@ namespace task_monitor
 
         /// <summary>把下一次公网 IP 查询与地区查询都拉到现在：不改变任何节奏常量，
         /// 只是让轮询线程下一拍立刻重查（原先要等最多 10 分钟）。UI 线程可安全调用。</summary>
-        public void RequestImmediateRefresh()
+        public void RequestImmediateRefresh(string source = "刷新按钮")
         {
             _publicIpNextTryMs = 0;     // 让 nowMs >= _publicIpNextTryMs 成立 → 下一拍就查
             _geoFetchedAtMs = 0;        // 地区缓存一起作废，IP 没变也会重取
             _proxyStreak = 0;           // 用户正在盯着看：回到最紧的 15s 档（不然可能还是 60s）
             _burstUntilMs = (Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency) + 10_000;
-            Logger.Debug("用户点击刷新——公网 IP 与地区缓存已作废，接下来 10 秒每秒重查");
+            NetHealth.InvalidateGatewayCache();     // 网关/DNS 也一起重取（原来要等 300 秒）
+            _wifiCache = null;                       // WiFi 详情（SSID）也重查，别拿一分钟前的
+            _wifiDetailsRequested = true;
+            // 2026-11-29（实测反馈）：打开面板与点刷新都会催探测，日志连成一片。
+            //   ① 后面加括号写明来源；② 800ms 内重复请求只记一行（动作照做，只是不重复刷日志）。
+            long nowMsReq = Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
+            if (nowMsReq - _lastRefreshLogMs >= 800)
+            {
+                _lastRefreshLogMs = nowMsReq;
+                Logger.Debug(Logger.LogChannel.Net,
+                    $"催探测（来源：{source}）——公网 IP 与地区缓存已作废，接下来 10 秒每秒重查");
+            }
         }
 
         /// <summary>The adapter to inspect (NetSampler's current selection), or null.</summary>
@@ -295,8 +300,8 @@ namespace task_monitor
             // （2026-11-16 VM 日志：6 次退出里 1 次 1016ms）。
             // 线程是后台线程，进程退出时自然结束，不需要为它阻塞界面。
             bool stopped = _pollThread.Join(250);
-            if (!stopped) Logger.Debug("NetInfoSampler 未在 250ms 内退出——后台线程会在进程结束时结束");
-            else Logger.Debug("NetInfoSampler 已停止");
+            if (!stopped) Logger.Debug(Logger.LogChannel.Net, "NetInfoSampler 未在 250ms 内退出——后台线程会在进程结束时结束");
+            else Logger.Debug(Logger.LogChannel.Net, "NetInfoSampler 已停止");
             return true;                     // 对调用方而言「停止已完成」，不再等待
         }
 
@@ -330,7 +335,7 @@ namespace task_monitor
                     _pollWake.WaitOne(delay < 250 ? 250 : delay);
                 }
             }
-            finally { Logger.Debug("NetInfoSampler poll 线程已退出"); }
+            finally { Logger.Debug(Logger.LogChannel.Net, "NetInfoSampler poll 线程已退出"); }
         }
 
         private void PollOnce()
@@ -415,10 +420,7 @@ namespace task_monitor
             info.GatewayRttViaTcp = gwTcp;
 
             bool pubStale = false, pubTcp = false;
-            info.PublicRttMs = _publicIpLookupEnabled
-                ? ProbeSmooth(PublicProbeHost, _pubSamples, ref _pubLast, out pubStale, out pubTcp,
-                              allowTcpFallback: true)                   // www.baidu.com:443 可握手
-                : -1;
+            info.PublicRttMs = _publicIpLookupEnabled ? ProbePublic(out pubStale, out pubTcp) : -1;
             info.PublicRttStale = _publicIpLookupEnabled && pubStale;
             info.PublicRttViaTcp = _publicIpLookupEnabled && pubTcp;
 
@@ -430,6 +432,24 @@ namespace task_monitor
             {
                 _adapterId = nic.Id;
                 _publicIpNextTryMs = 0;
+                NetHealth.InvalidateGatewayCache();
+            }
+            // 2026-11-30（实测反馈）：
+            // 同一块网卡换到另一个网段时适配器 Id 不变，但本地 IP 会变 —— 这里也作废网关缓存。
+            if (!string.IsNullOrEmpty(info.LocalIp) && !string.Equals(info.LocalIp, _lastLocalIp, StringComparison.Ordinal))
+            {
+                if (_lastLocalIp != null)
+                {
+                    // 2026-12-01（实测反馈）：
+                    // 换热点/换路由器时适配器 Id 不变、只有本地 IP 变 —— 这里顺带把 WiFi 详情
+                    // 缓存也作废，并立刻重查一次，界面无需手动刷新。
+                    Logger.Debug(Logger.LogChannel.Net,
+                        $"本地 IP 变化 {_lastLocalIp} → {info.LocalIp}——网关/DNS 与 WiFi 详情缓存作废");
+                    NetHealth.InvalidateGatewayCache();
+                    _wifiCache = null;
+                    _wifiDetailsRequested = true;
+                }
+                _lastLocalIp = info.LocalIp;
             }
             // 开 / 关代理都会换出口 IP：状态一变就立刻重查，不等 10 分钟节奏，也不等用户点刷新。
             if (!string.Equals(info.ProxyNote, _lastProxyNote, StringComparison.Ordinal))
@@ -438,7 +458,7 @@ namespace task_monitor
                 _publicIpNextTryMs = 0;
                 _geoFetchedAtMs = 0;      // 换出口了，地区也跟着重取
                 _proxyStreak = 0;         // 刚开关代理：回到最紧的 15s 档
-                Logger.Debug(info.ProxyNote == null
+                Logger.Debug(Logger.LogChannel.Net, info.ProxyNote == null
                     ? "代理已关闭——立即重查出口 IP"
                     : $"代理已启用（{info.ProxyNote}）——立即重查出口 IP");
             }
@@ -449,7 +469,20 @@ namespace task_monitor
                 // The v6 lookup is skipped entirely without a global v6 address — otherwise
                 // a v4-only machine would eat up to 3 endpoints × HttpTimeoutMs of blocking
                 // on this thread every retry cycle for a value that can never exist.
-                string ip6 = hasGlobalV6 ? FetchPublicIpV6() : null;
+                // 2026-12-01（实测反馈）：把"本机有没有全局 v6 地址"
+                // 与"v6 查询结果"各记一行 —— 否则分不清是网络没有 v6，还是查询失败。
+                string ip6 = null;
+                if (!hasGlobalV6)
+                {
+                    Logger.Debug(Logger.LogChannel.Net, "[IPv6] 本机无全局 v6 地址 —— 跳过查询（该行隐藏）");
+                }
+                else
+                {
+                    ip6 = FetchPublicIpV6();
+                    Logger.Debug(Logger.LogChannel.Net, ip6 == null
+                        ? "[IPv6] 有 v6 地址但端点全失败（行隐藏；代理/防火墙挡住 v6 直连时常见）"
+                        : "[IPv6] 查询成功 " + ip6);
+                }
                 if (ip != null || ip6 != null)
                 {
                     _publicIpFailStreak = 0;
@@ -480,7 +513,7 @@ namespace task_monitor
                     long backoff = PublicIpFirstRetryMs << (_publicIpFailStreak - 1);
                     _publicIpNextTryMs = nowMs + Math.Min(backoff, PublicIpRetrySeconds * 1000L);
                     if (_publicIpFailStreak <= 3)
-                        Logger.Debug($"公网 IP 查询失败（连续第 {_publicIpFailStreak} 次）"
+                        Logger.Debug(Logger.LogChannel.Net, $"公网 IP 查询失败（连续第 {_publicIpFailStreak} 次）"
                                    + $"——{Math.Min(backoff, PublicIpRetrySeconds * 1000L) / 1000} 秒后重试");
                 }
                 if (ip != null)
@@ -493,7 +526,7 @@ namespace task_monitor
                         // （换节点不改系统代理配置，所以「代理状态变化」那条路径不会触发，
                         //  必须在这里单独清零 —— 否则会一路按 60 秒查，用户觉得"换节点不跟"。）
                         _proxyStreak = 0;
-                        Logger.Debug("出口 IP 已变化——查询节奏回到 15 秒档");
+                        Logger.Debug(Logger.LogChannel.Net, "出口 IP 已变化——查询节奏回到 15 秒档");
                     }
                     _publicIp = ip;
                 }
@@ -545,11 +578,32 @@ namespace task_monitor
             info.Ssid = wifi.Ssid;
             info.WifiStandard = PhyTypeToString(wifi.PhyType);
             info.WifiBand = BandToString(wifi.CenterFreqKhz);
+            info.WifiSignalQuality = wifi.SignalQuality;
             info.WifiChannelWidth = wifi.ChannelWidthMHz > 0
                 ? wifi.EightyPlusEighty ? "80+80 MHz" : wifi.ChannelWidthMHz + " MHz"
                 : null;
-            info.LinkRxBps = wifi.RxRateKbps * 1000L;
-            info.LinkTxBps = wifi.TxRateKbps * 1000L;
+            // 2026-12-01（实测反馈）：wlanapi 的 ulRxRate/ulTxRate
+            // 有些驱动填 0 —— 直接覆盖会把 nic.Speed（协商链路速率）抹成 0。为 0 时不覆盖。
+            // 2026-12-01：某些驱动在 ulRxRate/ulTxRate 里填的是脏数据（实测出现过
+            // 2147 Gbps、0 bps 这种组合）。超过 100 Gbps 或与网卡协商值差 10 倍以上 → 丢弃，
+            // 让下面退回 nic.Speed。物理上单条链路的协商速率不可能超过这个量级。
+            const long MaxSaneBps = 100_000_000_000L;   // 100 Gbps
+            long nicSpeed = 0;
+            try { nicSpeed = nic.Speed; } catch { }
+            bool Sane(long bps) => bps > 0 && bps <= MaxSaneBps
+                                   && (nicSpeed <= 0 || bps >= nicSpeed / 10 && bps <= nicSpeed * 10);
+
+            if (wifi.RxRateKbps > 0 && Sane(wifi.RxRateKbps * 1000L))
+                info.LinkRxBps = wifi.RxRateKbps * 1000L;
+            if (wifi.TxRateKbps > 0 && Sane(wifi.TxRateKbps * 1000L))
+                info.LinkTxBps = wifi.TxRateKbps * 1000L;
+            // 2026-12-01：有些驱动把 ulRxRate/ulTxRate 填 0，而这条路径在调用方是**提前 return**，
+            // 后面的 nic.Speed 兜底根本跑不到 → 界面一直「—」。这里自己兜一次。
+            if (info.LinkRxBps <= 0 && info.LinkTxBps <= 0)
+            {
+                try { info.LinkRxBps = info.LinkTxBps = nic.Speed; }
+                catch { }
+            }
             return true;
         }
 
@@ -564,9 +618,34 @@ namespace task_monitor
             if (_wifiCache != null
                 && _wifiCache.AdapterId == nic.Id
                 && nowMs - _wifiCache.RefreshedAtMs <= WifiCacheTimeoutMs)
+            {
+                // 隐私自证（2026-11-28）：每次"面板打开请求 WiFi 详情"都留一行；
+                // 命中缓存时不碰 wlanapi —— 用户可据此核对"程序什么时候查过 WiFi"。
+                Logger.Debug(Logger.LogChannel.Net, $"[WiFi] 请求详情 adapter={nic.Id} 命中缓存（未调用 wlanapi）");
                 return;   // still fresh — reuse, no wlanapi call
+            }
+            Logger.Debug(Logger.LogChannel.Net, $"[WiFi] 请求详情 adapter={nic.Id} 缓存未命中 → 调用 wlanapi（位置敏感）");
 
-            if (TryQueryWifiLive(nic, out WlanInterop.WlanConnectionInfo fresh) && fresh != null)
+            bool wifiOk = TryQueryWifiLive(nic, out WlanInterop.WlanConnectionInfo fresh);
+            // 2026-11-30：原来查询失败是静默的，SSID 为空时无从查 —— 成功/失败各记一行。
+            if (wifiOk && fresh != null)
+                Logger.Debug(Logger.LogChannel.Net,
+                    "[WiFi] 查询成功 ssid=" + (string.IsNullOrEmpty(fresh.Ssid) ? "<空>" : fresh.Ssid)
+                    + " 中心频率=" + fresh.CenterFreqKhz + "kHz 带宽=" + fresh.ChannelWidthMHz + "MHz"
+                    + " 信号=" + fresh.SignalQuality + " PHY=" + fresh.PhyType);
+            else
+            {
+                uint rc = WlanInterop.LastErrorCode;
+                string why = rc == 5
+                    ? "拒绝访问：Windows 位置服务已关闭（设置 → 隐私和安全性 → 位置 → 打开「位置服务」）"
+                    : rc == 1168 ? "找不到该无线接口"
+                    : rc == 0 ? "接口未处于已连接状态"
+                    : "win32 错误 " + rc;
+                Logger.Debug(Logger.LogChannel.Net, "[WiFi] 查询失败——" + why + "；SSID 显示为空");
+                Logger.WarnOnce("wifi-ssid-unavailable", "无线名称（SSID）读不到：" + why);
+            }
+
+            if (wifiOk && fresh != null)
             {
                 _wifiCache = new WifiCache
                 {
@@ -719,6 +798,39 @@ namespace task_monitor
         /// why keep-last：一次超时就显示 "—" 会让延迟看起来忽有忽无，用户无法判断"是真的差还是探测失败"
         /// （2026-11-16 反馈）。显示 "~12 ms" 表示"上次测到的值，本次未取到"。
         /// </summary>
+        /// <summary>
+        /// 公网延迟探测：先试上次探通的目标（命中率高、少打请求）；不通则按降级链
+        /// （baidu → qq → 223.5.5.5）全试，探通即记住；全不通清空记忆。
+        /// </summary>
+        private long ProbePublic(out bool stale, out bool tcp)
+        {
+            stale = false;
+            tcp = false;
+
+            if (!string.IsNullOrEmpty(_pubHostChosen))
+            {
+                long rtt = ProbeSmooth(_pubHostChosen, _pubSamples, ref _pubLast, out stale, out tcp,
+                                       allowTcpFallback: true);
+                if (rtt >= 0) return rtt;
+                _pubHostChosen = null;
+            }
+
+            foreach (string host in PublicProbeHosts)
+            {
+                long rtt = ProbeSmooth(host, _pubSamples, ref _pubLast, out stale, out tcp,
+                                       allowTcpFallback: true);
+                if (rtt >= 0)
+                {
+                    _pubHostChosen = host;
+                    Logger.Debug(Logger.LogChannel.Net, $"公网延迟探测目标切换为 {host}");
+                    return rtt;
+                }
+            }
+
+            Logger.Debug(Logger.LogChannel.Net, "公网延迟：全部探测目标都不通");
+            return -1;
+        }
+
         private long ProbeSmooth(string hostOrAddress,
                                         System.Collections.Generic.Queue<long> ring,
                                         ref long last, out bool stale, out bool viaTcp,
@@ -751,7 +863,7 @@ namespace task_monitor
             if (last < 0 && _rttFailLogs < 3)
             {
                 _rttFailLogs++;
-                Logger.Debug($"延迟探测失败且从无成功值（host={hostOrAddress}）——界面显示 —，下一拍继续试");
+                Logger.Debug(Logger.LogChannel.Net, $"延迟探测失败且从无成功值（host={hostOrAddress}）——界面显示 —，下一拍继续试");
             }
             return last;      // -1 = 从未成功过（UI 显示 —）
         }
@@ -845,7 +957,7 @@ namespace task_monitor
                 if (_geoFailLogs < 3)
                 {
                     _geoFailLogs++;
-                    Logger.Debug($"地区查询失败（IP={_publicIp}）——{GeoRetryMs / 1000} 秒后重试");
+                    Logger.Debug(Logger.LogChannel.Net, $"地区查询失败（IP={_publicIp}）——{GeoRetryMs / 1000} 秒后重试");
                 }
                 return;
             }

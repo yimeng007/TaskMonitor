@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace task_monitor
 {
@@ -146,6 +147,11 @@ namespace task_monitor
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
+        // 卷剩余空间（2026-11-24）：磁盘详情显示「C: 剩 82/256 GB」用
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool GetDiskFreeSpaceExW(string directoryName,
+            out ulong freeBytesAvailable, out ulong totalBytes, out ulong totalFreeBytes);
+
         [DllImport("kernel32.dll", SetLastError = false)]
         internal static extern ulong GetTickCount64();
 
@@ -167,9 +173,13 @@ namespace task_monitor
 
             Logger.Info($"空闲内存回收（{reason ?? "常规"}）：GC 间隔限流 {TrimMinIntervalMs}ms，距上次 {(gap < 0 ? "首次" : gap + "ms")}");
             // 压缩式：普通 GC 会留空洞，Private 字节降不下来。
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-            // GC 只收托管堆；WPF 渲染缓存 / 位图 / D3D 表面仍挂在工作集里，需显式还回去。
-            try { TrimWorkingSet(); } catch { /* 只为省内存，失败不影响功能 */ }
+            // 2026-11-25：改到线程池、非阻塞收集 —— 原来 blocking+compacting 在 UI 线程，
+            // 启动后（详情预热 / 关窗）会顿一下；回收效果几乎一样，界面不再卡。
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: false);
+                try { TrimWorkingSet(); } catch { /* 只为省内存，失败不影响功能 */ }
+            });
         }
 
         // A collection closer than this to the previous one is skipped: a burst of window closes

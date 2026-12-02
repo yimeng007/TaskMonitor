@@ -238,14 +238,14 @@
                           HorizontalAlignment="Center"
                           Margin="0,16,0,0" />
 
-                <!-- 兼容性提示：文案与上游 v2026.11.7.1 保持一致（用户 2026-11-12 定：
-                     上游本来就这么写，就不自行改动；点名与否留给后续变化时再研究）。 -->
+                <!-- 按需出现：只有检测到第三方任务栏工具时才显示（见 UpdateTaskbarWarning）。 -->
                 <ui:InfoBar x:Name="TaskbarWarning"
                             Title="兼容性提示"
-                            Message="安装第三方任务栏扩展（如 ExplorerPatcher、StartAllBack）可能与本软件冲突，导致窗口位置异常或无法正常显示。"
+                            Message="检测到第三方任务栏工具，它会重写任务栏布局，可能与本软件冲突导致窗口位置异常。建议改用「悬浮窗」模式。"
                             Severity="Warning"
                             IsOpen="True"
                             IsClosable="False"
+                            Visibility="Collapsed"
                             Width="612"
                             HorizontalAlignment="Center"
                             Margin="0,16,0,0" />
@@ -502,7 +502,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <!-- 网络流量统计默认关（2026-11-11 用户定的），新装用户不知道有这个功能，
+                <!-- 网络流量统计默认关（2026-11-11 定的），新装用户不知道有这个功能，
                      所以在向导最后一行顺带点名一次，比只写在设置页说明里更容易被发现。 -->
                 <TextBlock Grid.Column="0" Text="之后可在“设置 → 外观”中修改；网络流量统计默认关闭，想看在“设置 → 外观 → 网络流量统计”里打开"
                            Style="{DynamicResource CaptionTextBlockStyle}"

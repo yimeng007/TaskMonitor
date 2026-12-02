@@ -55,6 +55,18 @@ namespace task_monitor
         // Header slot the shell parks its pin toggle in (IDetailView).
         public ContentControl PinSlot => PinSlotHost;
 
+        // 2026-11-29：三态行要"跟紧响应" —— 首开时公网 IP/延迟还没回来，
+        // 不能一上来就写"网关不通"（看起来像卡住了），前 3 秒先给"正在检测…"。
+        private readonly long _openedAtMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
+                                          / System.Diagnostics.Stopwatch.Frequency;
+
+        // 2026-11-29（用户问"三态和刷新联动吗"）：点刷新后让状态行先显示"正在检测…"约 2.5 秒，
+        // 再回到真实判定 —— 否则用户在"在线"状态下点刷新，界面毫无变化，会以为按钮没生效。
+        private long _refreshRequestedAtMs = long.MinValue / 2;
+
+        // 公网 IP 有值、但公网延迟连续多少拍没回来 —— 用来识破"IP 是 10 分钟前缓存、其实已经断网"。
+        private int _pubRttMissStreak;
+
         public NetDetailView(bool dark)
         {
             InitializeComponent();
@@ -68,7 +80,10 @@ namespace task_monitor
             // 连接 spans both columns; keep its trim boundary just left of 速率's label.
             BandGrid.LayoutUpdated += (_, _) => UpdateConnTrimBoundary();
 
-        }
+        
+            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            FollowTip.Enable(this);
+}
 
         // 连接 spans both columns, so without a cap it would ellipsize at the window edge,
         // UNDER the 速率 cell — and with a plain column cap it would ellipsize at the
@@ -110,15 +125,9 @@ namespace task_monitor
             }
         }
 
-        /// <summary>
-        /// 「总量（ ↑ 上传　↓ 下载 ）」的统一写法，本月和今日两行共用。
-        /// 全零返回 "—"：刚开始跑、或刚跨日/跨月归零时，写 "0 B" 容易被当成统计坏了。
-        ///
-        /// 演进过程（别退回去）：最初是「总量（上传 X / 下载 Y）」，约 40 字符、弹窗只有 ~340 px，
-        /// 必然折行且折出孤零零一个「MB）」压在下一行标签上；去掉括号改箭头后省了宽度，
-        /// 但箭头紧贴数字，缩放后箭头会糊在数字上。现在：括号回来 + 每个箭头前后都留半角空格，
-        /// 两段之间用全角空格（半角只有 3 px，分不开）；数值内部的空格换 NBSP 防「973.65」被劈开。
-        /// </summary>
+        /// <summary>「总量（ ↑ 上传　↓ 下载 ）」的统一写法，本月/今日共用；全零返回 "—"
+        /// （写 "0 B" 容易被当成统计坏了）。别退回旧格式：空格用全角分隔、
+        /// 数值内部用 NBSP，否则窄弹窗会折行并劈开数字。</summary>
         private static string FormatUsage(long total, long up, long down)
         {
             if (total <= 0) return "—";
@@ -145,6 +154,10 @@ namespace task_monitor
             // 两行各自受设置里的开关控制（默认都显示）。
             UsageCell.Visibility = NetUsage.ShowMonth ? Visibility.Visible : Visibility.Collapsed;
             TodayUsageCell.Visibility = NetUsage.ShowToday ? Visibility.Visible : Visibility.Collapsed;
+            // 本月 / 今日 都关时，整块（含 9 + 6 的外边距）一起收掉 ——
+            // 只收子项的话，那 15px 空白还在，网络页就会比其它四页多一截空隙（2026-11-23 统一间距时发现）。
+            UsageStack.Visibility = (NetUsage.ShowMonth || NetUsage.ShowToday)
+                ? Visibility.Visible : Visibility.Collapsed;
             if (NetUsage.ShowMonth)
                 UsageValueRun.Text = FormatUsage(NetUsage.MonthTotalBytes, NetUsage.MonthUpBytes, NetUsage.MonthDownBytes);
             if (NetUsage.ShowToday)
@@ -163,8 +176,25 @@ namespace task_monitor
             string connText = BuildConnText(info);
             ConnValueRun.Text = connText;
             SetCell(StdCell, StdValueRun, info.WifiStandard);
-            SetCell(BandCell, BandValueRun, BandAndWidth(info));
+            // 标准格悬停：说明这一代是什么（保留 802.11n 这类协议名，2026-12-01 要求）。
+            string stdTip = BuildStdTip(info.WifiStandard);
+            if (!Equals(StdCell.ToolTip, stdTip)) StdCell.ToolTip = stdTip;
+            string bandText = BandAndWidth(info);
+            if (info.WifiSignalQuality > 0)
+            {
+                // 格子里给"强/中/弱"（驱动百分比口径不稳，具体数值放悬停）；
+                // 省掉"信号"二字，否则 "5 GHz · 80 MHz · 信号 强" 会被截断。
+                string lvl = SignalLevelText(info.WifiSignalQuality);
+                bandText = string.IsNullOrEmpty(bandText) ? lvl : bandText + " · " + lvl;
+            }
+            SetCell(BandCell, BandValueRun, bandText);
             RateValueRun.Text = FormatLinkRate(info.LinkRxBps, info.LinkTxBps) ?? "—";
+            // 悬停显示"当前值 + 实时流量"（2026-12-01）：原来提示里只有静态说明，
+            // 想知道此刻跑多少还得自己算。值变才重设，避免每秒重建字符串。
+            string rateTip = BuildLinkTip(info, s);
+            if (!Equals(RateCell.ToolTip, rateTip)) RateCell.ToolTip = rateTip;
+            string bandTip = BuildBandTip(info, s);
+            if (!Equals(BandCell.ToolTip, bandTip)) BandCell.ToolTip = bandTip;
             // The indent exists only to line 速率's label up with 频段's value below —
             // drop it when that cell is collapsed (wired), so 速率 sits flush at the
             // column start again. NOTE: the trailing space in "频段： " is significant —
@@ -172,10 +202,29 @@ namespace task_monitor
             // inter-Run whitespace into a rendered space that survives an emptied run),
             // so the indent text itself carries the space that follows 频段：'s label.
             RateIndentRun.Text = BandCell.Visibility == Visibility.Visible ? "频段： " : "";
-            // The cell trims a long SSID — the tooltip carries the full text (+ adapter).
-            ConnCell.ToolTip = string.IsNullOrEmpty(s.NetAdapterName)
-                ? BuildConnTip(info, connText)
-                : BuildConnTip(info, connText) + "\n" + s.NetAdapterName;
+
+            // 网络健康（2026-11-24）：丢包/错误累计、TCP 连接数、网关、DNS 长时间不关机时这些计数会到 6~10 位，直接 ToString 会把右列「错误」「网关」挤掉。 超过 5 位就折成「万 / 亿」，精确值放进 ToolTip（2026-11-25）
+            DiscardValueRun.Text = s.NetStatsValid ? CountFormatter.Format(s.NetDiscards) : "—";
+            ErrorValueRun.Text = s.NetStatsValid ? CountFormatter.Format(s.NetErrors) : "—";
+            TcpValueText.Text = s.NetTcpConnections >= 0 ? CountFormatter.Format(s.NetTcpConnections) : "—";
+
+            if (s.NetStatsValid)
+            {
+                DiscardValueRun.ToolTip = $"累计丢弃 {s.NetDiscards:N0} 个包";
+                ErrorValueRun.ToolTip = $"累计错误 {s.NetErrors:N0} 个包";
+            }
+            if (s.NetTcpConnections >= 0)
+                TcpValueText.ToolTip = $"当前 {s.NetTcpConnections:N0} 个连接";
+            GatewayValueText.Text = string.IsNullOrEmpty(s.NetGateway) ? "—" : s.NetGateway;
+            // 家用路由器兼任 DNS 时两者相同（常态）→ 写「同网关」，不同时照常显示。
+            bool dnsSameAsGateway = !string.IsNullOrEmpty(s.NetDns)
+                                  && string.Equals(s.NetDns, s.NetGateway, StringComparison.OrdinalIgnoreCase);
+            DnsValueRun.Text = string.IsNullOrEmpty(s.NetDns) ? "—" : (dnsSameAsGateway ? "同网关" : s.NetDns);
+            DnsValueRun.ToolTip = dnsSameAsGateway
+                ? "DNS 就是网关（路由器兼做 DNS 转发）；想改进解析速度可自行指定公共 DNS"
+                : null;
+            // 悬停提示分段（2026-11-30 实测反馈）：每项一行。
+            ConnCell.ToolTip = BuildConnTip(info, connText, s.NetAdapterName);
             // LocalIp falls back to a global v6 address when the adapter has no v4 — the
             // label says which one it's showing (公网 IPv4 is always v4: its endpoints are).
             LocalIpLabel.Text = info.LocalIp?.IndexOf(':') >= 0 ? "本机 IPv6：" : "本机 IPv4：";
@@ -188,7 +237,27 @@ namespace task_monitor
                 SetIpButton(PublicIpButton, info.PublicIp);
             // 只要经代理就提示一次位置说明：换节点后点刷新可立即重查。
             // （不按档位显示 —— 那会导致"显示→消失→再现"的闪烁，见 NetInfo.ShowRefreshHint 注释。）
-            RefreshHintText.Visibility = info.ShowRefreshHint ? Visibility.Visible : Visibility.Collapsed;
+            string reach = ComputeReach(info);
+            if (ReachStateText.Text != reach) ReachStateText.Text = reach;
+
+            // 状态区三行：① 三态 ② WiFi 名称（读不到就整行隐藏，原因在「连接」悬停里）
+            // ③ 代理提示（仅经代理时）。值不变不赋值，避免每秒重排。
+            bool isWifi = info.ConnectionType != null
+                          && info.ConnectionType.IndexOf("WLAN", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            string ssidLine = isWifi && !string.IsNullOrEmpty(info.Ssid) ? "WiFi：" + info.Ssid : null;
+            if (ssidLine == null)
+            {
+                if (SsidText.Visibility != Visibility.Collapsed) SsidText.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                if (SsidText.Text != ssidLine) SsidText.Text = ssidLine;
+                if (SsidText.Visibility != Visibility.Visible) SsidText.Visibility = Visibility.Visible;
+            }
+
+            Visibility proxyVis = info.ShowRefreshHint ? Visibility.Visible : Visibility.Collapsed;
+            if (ProxyHintText.Visibility != proxyVis) ProxyHintText.Visibility = proxyVis;
             UpdatePublicIpChangeMark(info);
             // Full-width v6 row: absent (no v6 connectivity / lookup pending) → the whole
             // cell collapses, like the Wi-Fi cells — a permanent "—" row would just be a
@@ -205,8 +274,8 @@ namespace task_monitor
             UpdatePublicIpEye();
             // stale = 本次没探到、显示的是上次有效值 → 前面加 "~"，
             // 让人分得清「真的 12ms」和「上次是 12ms、这次没测到」。
-            GatewayRttRun.Text = FormatRtt(info.GatewayRttMs, info.GatewayRttStale, info.GatewayRttViaTcp);
-            PublicRttRun.Text = FormatRtt(info.PublicRttMs, info.PublicRttStale, info.PublicRttViaTcp);
+            GatewayRttText.Text = FormatRtt(info.GatewayRttMs, info.GatewayRttStale, info.GatewayRttViaTcp);
+            PublicRttText.Text = FormatRtt(info.PublicRttMs, info.PublicRttStale, info.PublicRttViaTcp);
 
 
             // Keep the open tooltip in lockstep with this per-second refresh.
@@ -250,15 +319,34 @@ namespace task_monitor
         }
 
         // 悬挂在「连接」格上的完整解释：只在有隧道网卡时补充，否则沿用原有文案。
-        private static string BuildConnTip(NetInfo info, string connText)
+        /// <summary>
+        /// 「连接」格的悬停提示：**每项一行**（原来拼成一段，长到看不清）。
+        /// 顺序：连接 / 代理 / 网卡 / 名称读不到的原因。
+        /// </summary>
+        private static string BuildConnTip(NetInfo info, string connText, string adapterName)
         {
-            if (string.IsNullOrEmpty(info.ProxyNote)) return connText;
-            // 措辞要跟代理方式对上（2026-11-17）：ProxyNote 可能是「隧道网卡名」（TUN 模式）也可能是
-            // 「系统代理 host:port」（PAC / HTTP 代理模式），一律写「隧道网卡：」是错的。
-            bool tun = !info.ProxyNote.StartsWith("系统代理", StringComparison.Ordinal);
-            return connText
-                + (tun ? "\n隧道网卡：" : "\n系统代理：") + info.ProxyNote
-                + "\n统计的是物理网卡（含代理加密开销），不是隧道网卡的字节数。";
+            var lines = new System.Collections.Generic.List<string> { connText };
+
+            if (!string.IsNullOrEmpty(info.ProxyNote))
+            {
+                // ProxyNote 可能自带「系统代理」前缀，别再加一次（截图里出现过
+                // "系统代理 系统代理 127.0.0.1:17600"）。
+                bool hasPrefix = info.ProxyNote.StartsWith("系统代理", StringComparison.Ordinal);
+                bool tun = !hasPrefix;
+                string note = hasPrefix
+                    ? info.ProxyNote
+                    : (tun ? "隧道网卡 " : "系统代理 ") + info.ProxyNote;
+                lines.Add("代理：" + note + "（流量统计的是物理网卡）");
+            }
+
+            if (!string.IsNullOrEmpty(adapterName)) lines.Add("网卡：" + adapterName);
+
+            bool wifiNoName = string.IsNullOrEmpty(info.Ssid) && info.ConnectionType != null
+                              && info.ConnectionType.IndexOf("WLAN", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (wifiNoName)
+                lines.Add("WiFi 名称读不到：Windows 位置服务没打开（设置 → 隐私和安全性 → 位置 → 打开「位置服务」）");
+
+            return string.Join(Environment.NewLine, lines);
         }
 
         // A labeled cell (标签：值) whose value can be absent: absent → the whole cell
@@ -282,11 +370,69 @@ namespace task_monitor
         }
 
         // Negotiated link rate in bits/s (NOT bytes — NetRateFormatter doesn't apply).
+
+        /// <summary>「标准」悬停提示：给这一代 Wi-Fi 的协议名与一句话说明。</summary>
+        private static string BuildStdTip(string standard)
+        {
+            if (string.IsNullOrEmpty(standard))
+                return "Wi-Fi 协议标准（Wi-Fi 4 / 5 / 6 / 6E / 7）"
+                     + Environment.NewLine + "由驱动上报；未连接无线时不显示";
+            if (standard.IndexOf("be", StringComparison.OrdinalIgnoreCase) >= 0)
+                return standard + Environment.NewLine + "802.11be：2.4 / 5 / 6 GHz，理论最高约 46 Gbps";
+            if (standard.IndexOf("6E", StringComparison.OrdinalIgnoreCase) >= 0)
+                return standard + Environment.NewLine + "802.11ax 的 6 GHz 版本：信道干净、干扰少";
+            if (standard.IndexOf("Wi-Fi 6", StringComparison.OrdinalIgnoreCase) >= 0)
+                return standard + Environment.NewLine + "802.11ax：2.4 / 5 GHz，理论最高约 9.6 Gbps";
+            if (standard.IndexOf("Wi-Fi 5", StringComparison.OrdinalIgnoreCase) >= 0)
+                return standard + Environment.NewLine + "802.11ac：仅 5 GHz，理论最高约 3.5 Gbps";
+            if (standard.IndexOf("Wi-Fi 4", StringComparison.OrdinalIgnoreCase) >= 0)
+                return standard + Environment.NewLine
+                     + "802.11n：2.4 / 5 GHz，理论最高 600 Mbps" + Environment.NewLine
+                     + "目前仍在用的最低一档；再早的 802.11a / b / g 已少见";
+            return standard + Environment.NewLine + "较早的无线标准（802.11a / b / g 等），带宽通常较低";
+        }
+
+
         // Rx/Tx shown as one number when they match (the common case), else 接收/发送.
+        /// <summary>「链路」悬停提示：只给数值本身（实时流量在右上角 ↑↓，不重复）。</summary>
+        private static string BuildLinkTip(NetInfo info, SystemSnapshot s)
+        {
+            string link = FormatLinkRate(info.LinkRxBps, info.LinkTxBps);
+            // 数字与单位随每次采样刷新（1352 Mbps ↔ 1.2 Gbps 会跟着变）。
+            return string.IsNullOrEmpty(link)
+                ? "链路速率：读不到（驱动未上报）"
+                : "链路速率：" + link + "（网卡协商值）";
+        }
+
+        /// <summary>「频段」悬停提示：给"格子的完整原文（不截断）+ 一句说明"，
+        /// 不再逐项重复标签（2026-12-01 实测反馈）。</summary>
+        private static string BuildBandTip(NetInfo info, SystemSnapshot s)
+        {
+            string full = BandAndWidth(info);
+            if (info.WifiSignalQuality > 0)
+            {
+                string lvl = SignalLevelText(info.WifiSignalQuality);
+                full = string.IsNullOrEmpty(full)
+                    ? "信号 " + lvl + "（" + info.WifiSignalQuality + "%）"
+                    : full + " · 信号 " + lvl + "（" + info.WifiSignalQuality + "%）";
+            }
+            if (string.IsNullOrEmpty(full)) full = "未连接无线网络";
+            return full + Environment.NewLine
+                 + "2.4 GHz 穿墙好、速率低；5 / 6 GHz 速率高、穿墙差";
+        }
+
+        /// <summary>信号三档：≥70 强 / 40~69 中 / &lt;40 弱（驱动上报的 0–100）。</summary>
+        private static string SignalLevelText(int quality)
+            => quality >= 70 ? "强" : quality >= 40 ? "中" : "弱";
+
         private static string FormatLinkRate(long rxBps, long txBps)
         {
             if (rxBps <= 0 && txBps <= 0) return null;
             if (rxBps == txBps) return FormatBitsPerSec(rxBps);
+            // 2026-12-01：驱动常只报一侧（另一侧为 0），原来会显示 "2147 Gbps/0 bps"。
+            // 链路速率通常对称，只显示有值的那一侧。
+            if (rxBps <= 0) return FormatBitsPerSec(txBps);
+            if (txBps <= 0) return FormatBitsPerSec(rxBps);
             return FormatBitsPerSec(rxBps) + "/" + FormatBitsPerSec(txBps);
         }
 
@@ -298,14 +444,7 @@ namespace task_monitor
             return bps + " bps";
         }
 
-        /// <summary>
-        /// 延迟文本。三种前缀含义：
-        /// <list type="bullet">
-        /// <item>无前缀 —— ICMP 实测；</item>
-        /// <item><c>~</c> —— 本次没探到，显示的是上一次的 ICMP 值；</item>
-        /// <item><c>≈</c> —— ICMP 被网络拦了，用 TCP 443 握手量的（口径不同，一般略高于 ping）。</item>
-        /// </list>
-        /// </summary>
+        /// <summary>延迟文本：无前缀 = ICMP 实测；~ = 沿用上次值；≈ = ICMP 被拦、用 TCP 443 量的。</summary>
         private static string FormatRtt(long ms, bool stale = false, bool viaTcp = false)
         {
             if (ms < 0) return "—";
@@ -342,6 +481,30 @@ namespace task_monitor
         // 用「图标转一圈」代替禁用，既给了反馈，又不会挡住手（2026-11-16 反馈）。
         private DateTime _ipRefreshCooldownUntil = DateTime.MinValue;
 
+        /// <summary>
+        /// 网络三态文本。只读快照字段，**不额外发包**。
+        /// 「在线」以实时公网延迟为主证据（IP 是 10 分钟缓存，断网后仍挂着旧值）；
+        /// 刷新后 2.5 秒、首开 3 秒、以及刷新宽限期内都显示"正在检测…"。
+        /// </summary>
+        private string ComputeReach(NetInfo info)
+        {
+            long nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
+                       / System.Diagnostics.Stopwatch.Frequency;
+            bool probing = nowMs - _openedAtMs < 3000;
+            bool justRefreshed = nowMs - _refreshRequestedAtMs < 2500;
+            bool ipStillFetching = DateTime.UtcNow < _ipRefreshGraceUntil && string.IsNullOrEmpty(info.PublicIp);
+
+            if (info.PublicRttMs >= 0) _pubRttMissStreak = 0;
+            else if (!string.IsNullOrEmpty(info.PublicIp)) _pubRttMissStreak = Math.Min(_pubRttMissStreak + 1, 9);
+            else _pubRttMissStreak = 0;
+
+            if (string.IsNullOrEmpty(info.ConnectionType)) return "● 未连接";
+            if (justRefreshed || ipStillFetching) return "● 正在检测…";
+            if (info.PublicRttMs >= 0 || _pubRttMissStreak < 3) return "● 在线";
+            if (info.GatewayRttMs >= 0) return "● 本地已连接 · 公网不可达";
+            return probing ? "● 正在检测…" : "● 本地已连接 · 网关不通";
+        }
+
         private void RefreshIp_Click(object sender, RoutedEventArgs e)
         {
             var now = DateTime.UtcNow;
@@ -350,7 +513,9 @@ namespace task_monitor
             _ipRefreshCooldownUntil = now.AddSeconds(3);
 
             _ipRefreshGraceUntil = now.AddSeconds(12);
-            try { NetInfoSampler.Current?.RequestImmediateRefresh(); }
+            _refreshRequestedAtMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
+                                  / System.Diagnostics.Stopwatch.Frequency;   // 三态行进入"正在检测…"
+            try { NetInfoSampler.Current?.RequestImmediateRefresh("点刷新按钮"); }
             catch { /* 采样器已停（退出中）：点一下没反应，无害 */ }
         }
 
@@ -524,9 +689,7 @@ namespace task_monitor
         public void ApplyTheme(bool dark)
         {
             _dark = dark;
-            HistoryTipBorder.Background = dark
-                ? new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20))
-                : new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3));
+            TipChrome.ApplyBackground(HistoryTipBorder, dark);
 
             ApplyChartTheme();
         }
@@ -560,7 +723,7 @@ namespace task_monitor
         /// 不重复列），超出的补一个「…（共 N 个月）」。
         ///
         /// **为什么不用一个 TextBlock 拼字符串**：WPF 默认允许在数字与汉字之间断行，实测
-        /// `10月 161.00 GB` 会被拆成两行「10」+「月 161.00 GB」（2026-11-12 用户截图指出）。
+        /// `10月 161.00 GB` 会被拆成两行「10」+「月 161.00 GB」（2026-11-12 截图发现）。
         /// 这里改成每个月份一个**不可断行**的小 TextBlock 塞进 WrapPanel：换行只可能发生在
         /// 两个月份之间，任何「10月 161.00 GB」都不会被劈开。
         /// </summary>
@@ -593,7 +756,7 @@ namespace task_monitor
             bool gb = NetUsage.FixedGb;
             for (int i = start; i < past.Count; i++)
             {
-                // 月份之间用「、」分隔（用户 2026-11-12：只靠间距看着挤成一团）。
+                // 月份之间用「、」分隔（2026-11-12：只靠间距看着挤成一团）。
                 // 分隔符**粘在数值后面**而不是单独作为一个块 —— 单独放的话换行时会出现
                 // 「行首一个顿号」的难看情况。
                 bool lastToken = i == past.Count - 1;   // 最后一个不再跟顿号（后面的「…」自带分隔）
@@ -620,6 +783,7 @@ namespace task_monitor
                 MonthHistoryCell.Children.Add(more);
             }
 
+            UsageStack.Visibility = Visibility.Visible;   // 子项要显示，父容器先立起来
             MonthHistoryCell.Visibility = Visibility.Visible;
         }
 
@@ -632,7 +796,7 @@ namespace task_monitor
         /// <summary>
         /// 月份标签：**同一年的写「10月」，跨年的写「2025年12月」**。
         ///
-        /// 2026-11-12 用户定：不要 `25-12` 这种两位年份的压缩形态 —— 一是像日期不像年月，
+        /// 2026-11-12 定：不要 `25-12` 这种两位年份的压缩形态 —— 一是像日期不像年月，
         /// 二是两位数年份在多年使用后会有歧义（2025 与 2125 都写 25）。这里改成只有
         /// **不属于当前年**的月份才带完整年份，本年内的月份仍然是「10月」，宽度只多花在真正
         /// 需要区分的少数几条上；以后哪一年打开都按「那条记录自己的年份」显示，不需要特判。
@@ -645,5 +809,6 @@ namespace task_monitor
                             string.Equals(period.Substring(0, 4), current.Substring(0, 4), StringComparison.Ordinal);
             return sameYear ? month : period.Substring(0, 4) + "年" + month;   // 2025年12月
         }
+
     }
 }

@@ -32,9 +32,20 @@ namespace task_monitor
         public int Index { get; }                    // N of \\.\PhysicalDriveN
         public string Name { get; }                  // vendor + product model string
         public DiskKind Kind { get; }
-        public string TabTitle => string.IsNullOrEmpty(_driveLetters)
-            ? $"磁盘 {Index}"
-            : $"磁盘 {Index} ({_driveLetters})";    // tab header, Task Manager style: 磁盘 0 (C: D:)
+        /// <summary>标签页标题：按盘符（C盘 / C盘·D盘）；无盘符的盘回退「硬盘 N」以免重名。</summary>
+        public string TabTitle
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_driveLetters)) return $"硬盘 {Index}";
+                string[] letters = _driveLetters.Replace(":", "")
+                                                .Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (letters.Length == 0) return $"硬盘 {Index}";
+                // 2026-11-29：按**国内用户默认叫法**——分区叫"C盘/D盘"（资源管理器"本地磁盘(C:)"的口语），
+                // 物理设备才叫"硬盘"（下面的"硬盘：型号"那一行）。多分区时列成 "C盘·D盘"。
+                return letters.Length == 1 ? letters[0] + "盘" : string.Join("·", letters) + "盘";
+            }
+        }
 
         internal DiskInfo(int index, string name, DiskKind kind)
         {
@@ -111,6 +122,21 @@ namespace task_monitor
 
         // Space-joined drive letters on this disk ("C: D:"); empty when it holds no
         // mounted volume. Refreshed at each re-enumeration (mounts change over time).
+        /// <summary>外接设备（USB / SD）。内置盘走完整信息，外接只显示能拿到的那几项。</summary>
+        public bool IsExternal => Kind == DiskKind.Usb || Kind == DiskKind.Sd;
+
+        /// <summary>外部存储列表用的一行摘要：类型 · 容量 · 读写。</summary>
+        public string ExternalSummary
+        {
+            get
+            {
+                string kind = Kind == DiskKind.Usb ? "USB" : Kind == DiskKind.Sd ? "SD" : "外接";
+                string vol = string.IsNullOrEmpty(VolumeSpaceText) ? "" : " · " + VolumeSpaceText;
+                // 外接设备不采样实时读写（桥接单次查询可能数秒），这里只报类型与容量
+                return $"{kind}{vol}";
+            }
+        }
+
         public string DriveLetters
         {
             get => _driveLetters;
@@ -148,6 +174,85 @@ namespace task_monitor
             internal set { if (_writeBytesPerSec != value) { _writeBytesPerSec = value; Notify(nameof(WriteBytesPerSec)); } }
         }
 
+        // IOPS 与分区剩余空间（2026-11-24 加）
+        public double ReadIops { get; internal set; }
+        public double WriteIops { get; internal set; }
+        // 只有「首拍建基线 / 计数器无效」时才是没数据；真 0 要显示 0，不能显示 "—"（2026-11-24）
+        public bool IopsValid { get; internal set; }
+
+        public string IopsText
+            => !IopsValid ? "—" : $"读 {FmtIops(ReadIops)} · 写 {FmtIops(WriteIops)} 次/秒";
+
+        private string _volumeSpaceText = "";
+        public string VolumeSpaceText
+        {
+            get => _volumeSpaceText;
+            internal set
+            {
+                if (_volumeSpaceText == value) return;
+                _volumeSpaceText = value;
+                Notify(nameof(VolumeSpaceText));
+            }
+        }
+
+        // 容量横条（2026-11-24）：四个值 = 已用 / 0 / 0 / 剩余，与 GPU 显存条同一控件
+        private long[] _volumeBar;
+        /// <summary>两段容量分段是否完全相同（长度或任一元素不同即不同）。</summary>
+        private static bool SameBar(long[] a, long[] b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        public long[] VolumeBar
+        {
+            get => _volumeBar;
+            internal set
+            {
+                // B6（评审）：FormatVolumes 每拍都 new 数组，引用必不同；不做内容比较的话
+                // 每秒都会多一次 PropertyChanged + 重绘（容量根本没变）。
+                if (SameBar(_volumeBar, value)) return;
+                _volumeBar = value;
+                Notify(nameof(VolumeBar));
+                Notify(nameof(VolumePercentText));
+                Notify(nameof(VolumePercentOnFill));
+            }
+        }
+
+        /// <summary>容量已用百分比（画在横条里）：46% 这种。</summary>
+        public string VolumePercentText
+        {
+            get
+            {
+                var bar = _volumeBar;
+                if (bar == null || bar.Length < 4) return "";
+                long total = 0;
+                for (int i = 0; i < bar.Length; i++) total += bar[i];
+                if (total <= 0) return "";
+                double used = bar[0];
+                return $"{(used * 100.0 / total):F0}%";
+            }
+        }
+
+        // <summary> 横条里的百分比压在"已用蓝条"上还是"空白轨道"上（2026-11-24 反转反色）。 true → 文字用白色（压在蓝条上）；false → 用主题前景色（压在轨道上）。 判据：已用比例 ≥ 45% 时，居中的文字基本都落在蓝条里。 </summary>
+        public bool VolumePercentOnFill
+        {
+            get
+            {
+                var bar = _volumeBar;
+                if (bar == null || bar.Length < 4) return false;
+                long total = 0;
+                for (int i = 0; i < bar.Length; i++) total += bar[i];
+                if (total <= 0) return false;
+                return bar[0] * 100L / total >= 45;
+            }
+        }
+
+        private static string FmtIops(double v)
+            => v >= 1000 ? $"{v / 1000.0:F1}k" : $"{v:F0}";
+
         public double ResponseMs
         {
             get => _responseMs;
@@ -168,7 +273,12 @@ namespace task_monitor
     {
         public double HeadlinePercent;          // 0–100, per the 显示方式 setting (MetricDisplayMode)
         public double[] History;                // recent HeadlinePercent (oldest→newest), for the chart
+            // 每盘历史（与 Disks 同序）：DiskIndices[i] 对应 DiskHistories[i] 的 60 拍
+            public int[] DiskIndices;
+            public double[][] DiskHistories;
         public List<DiskInfo> Disks;            // per-disk live metrics
+        // 被隐藏的外接（USB）设备数量（2026-11-24）：外接盘不混进内置盘的标签组
+        public int HiddenExternalCount;
     }
 
     /// <summary>
@@ -197,8 +307,17 @@ namespace task_monitor
             public DiskInterop.DISK_PERFORMANCE Prev;
             public bool HasBaseline;
             public int Failures;
+            public long LastSlowLogTick;   // 上次记「本盘查询慢」的时间（限流用）
+            // 慢盘降级（2026-11-24）：某次查询超过 800ms → 60 秒内不再每拍查它，
+            // 否则 USB 桥接（尤其多 LUN 的移动硬盘）会把整个采样线程卡住 5 秒。
+            public long SkipUntilTick;
+            public long LastQueryMs;
+            // 每盘自己的 60 拍利用率历史（磁盘详情「汇总/单盘」切换用，2026-11-23）
+            public readonly Queue<double> History = new Queue<double>(MaxHistory + 1);
         }
 
+        // 被隐藏的外接（USB）设备数：只用于界面提示「另有 N 个外接设备未显示」
+        private int _hiddenExternal;
         private readonly Dictionary<int, DiskEntry> _disks = new Dictionary<int, DiskEntry>();
         private readonly Queue<double> _history = new Queue<double>(MaxHistory);
         private int _ticksSinceEnumerate = ReenumerateEveryTicks; // enumerate on the first Sample()
@@ -207,6 +326,11 @@ namespace task_monitor
         // 实测每 30 秒读一次会让紧随其后的 IOCTL_DISK_PERFORMANCE 偶发 200~900ms
         // （读写句柄打开会触发一次卷缓存刷新）。改成 5 分钟一次，干扰概率降一个量级。
         private const int SmartRefreshEveryEnumerates = 10;   // 10 × 30 tick ≈ 5 分钟
+
+        // 单盘查询慢阈值（2026-11-23）：总步骤超 300ms 只知道「有盘慢」，不知道是哪块。
+        // 这里对每块盘单独计时，超过 100ms 记一条带盘号的 WARN；同盘 60 秒内只记一次。
+        private const int SlowQueryMs = 100;
+        private static readonly long SlowLogIntervalTicks = System.Diagnostics.Stopwatch.Frequency * 60L;
         private int _enumeratesSinceSmart;
 
         // The 显示方式 last used to build the headline (taskbar STA thread only). A change
@@ -244,6 +368,16 @@ namespace task_monitor
             int utilCount = 0;
             foreach (var entry in _disks.Values)
             {
+                // 外接（USB/SD）不参与实时采样：单次 IOCTL 可能耗时数秒，会让整拍卡死（2026-11-24）
+                if (entry.Info.Kind == DiskKind.Usb || entry.Info.Kind == DiskKind.Sd) continue;
+
+                // 慢盘在跳过期里：跳过查询，沿用上次读数（否则整拍被 USB 桥拖住数秒）
+                if (entry.SkipUntilTick != 0 && System.Diagnostics.Stopwatch.GetTimestamp() < entry.SkipUntilTick)
+                {
+                    utilCount++;
+                    utilSum += entry.Info.UtilPercent;
+                    continue;
+                }
                 if (QueryDisk(entry))
                 {
                     utilSum += entry.Info.UtilPercent;
@@ -281,6 +415,20 @@ namespace task_monitor
                     headline = utilCount > 0 ? utilSum / utilCount : 0;
                     break;
             }
+            foreach (var e in _disks.Values)
+            {
+                e.History.Enqueue(e.Info.UtilPercent);
+                while (e.History.Count > MaxHistory) e.History.Dequeue();
+            }
+
+            // 分区剩余空间（2026-11-24）：盘符由枚举阶段给出，这里每拍查一次 GetDiskFreeSpaceEx
+            foreach (var e in _disks.Values)
+            {
+                var (spaceText, bar) = FormatVolumes(e.Info.DriveLetters);
+                e.Info.VolumeSpaceText = spaceText;
+                e.Info.VolumeBar = bar;
+            }
+
             _history.Enqueue(headline);
             while (_history.Count > MaxHistory) _history.Dequeue();
 
@@ -296,11 +444,42 @@ namespace task_monitor
                 HeadlinePercent = headline,
                 History = _history.ToArray(),
                 Disks = disks,
+                DiskIndices = sorted.ToArray(),
+                DiskHistories = BuildHistories(sorted),
+                HiddenExternalCount = _hiddenExternal,
             };
         }
 
         // ---------- per-tick: one IOCTL_DISK_PERFORMANCE per disk + Taskmgr's delta math ----------
         private bool QueryDisk(DiskEntry entry)
+        {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool ok = QueryDiskCore(entry);
+            long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000L
+                      / System.Diagnostics.Stopwatch.Frequency;
+            // 冷启动豁免（2026-11-24）：进程启动 5 秒内首次查询含设备初始化，慢是正常的
+            if (ms >= SlowQueryMs && !SystemSampler.InWarmup)
+            {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (entry.LastSlowLogTick == 0 || now - entry.LastSlowLogTick >= SlowLogIntervalTicks)
+                {
+                    entry.LastSlowLogTick = now;
+                    Logger.Warn($"磁盘查询慢：PhysicalDrive{entry.Info.Index}（{entry.Info.Name}）用时 {ms}ms"
+                                + (ms >= 300 ? "——疑似低功耗唤醒或盘忙" : ""));
+            entry.LastQueryMs = ms;
+            if (ms >= 800)
+            {
+                // 慢盘降频（2026-11-24 改）：原来一刀切跳过 60 秒，插回来的盘会"读数不刷新"，
+                // 看起来像卡住。改成**降到 3 秒查一次** —— 既不拖住整拍，数值也还在动。
+                entry.SkipUntilTick = System.Diagnostics.Stopwatch.GetTimestamp()
+                                       + System.Diagnostics.Stopwatch.Frequency * 3L;
+            }
+                }
+            }
+            return ok;
+        }
+
+        private bool QueryDiskCore(DiskEntry entry)
         {
             // Open fresh, query, close — never retain the handle (it would veto USB
             // safe-eject; see the class doc).
@@ -377,6 +556,13 @@ namespace task_monitor
                 entry.Info.ReadBytesPerSec = read;
                 entry.Info.WriteBytesPerSec = write;
                 entry.Info.ResponseMs = resp;
+
+                // IOPS（2026-11-24）：计数是累计值，取与上一拍的差再除以秒数
+                int wOps = unchecked(perf.WriteCount - entry.Prev.WriteCount);
+                if (wOps < 0) wOps = 0;
+                entry.Info.ReadIops = readOps > 0 ? readOps / seconds : 0;
+                entry.Info.WriteIops = seconds > 0 ? wOps / seconds : 0;
+                entry.Info.IopsValid = true;
             }
 
             entry.Prev = perf;
@@ -394,6 +580,9 @@ namespace task_monitor
             info.UtilPercent = 0;
             info.ReadBytesPerSec = 0;
             info.WriteBytesPerSec = 0;
+            info.ReadIops = 0;
+            info.WriteIops = 0;
+            info.IopsValid = false;
             info.ResponseMs = 0;
         }
 
@@ -420,14 +609,21 @@ namespace task_monitor
                     // Already tracked — keep its baseline, drop the probe handle.
                     handle.Dispose();
                     // 已在跟踪的盘：按 5 分钟节流刷新（见 SmartRefreshEveryEnumerates）
-                    if (refreshSmart) ApplySmartInfo(existing.Info, i);
+                    if (refreshSmart && existing.Info.Kind != DiskKind.Usb && existing.Info.Kind != DiskKind.Sd)
+                        ApplySmartInfo(existing.Info, i);
                     seen.Add(i);
                     continue;
                 }
 
-                if (!TryClassify(handle, i, out string name, out var kind))
+                if (!TryClassify(handle, i, out string name, out var kind, out bool isExternal))
                 {
-                    // FileBackedVirtual (VHD) or an unqueryable disk — excluded, as Taskmgr excludes it.
+                    // 外接（USB）设备：单独统计，不并入内置盘列表
+                    if (isExternal)
+                    {
+                        _hiddenExternal++;
+                        Logger.Info($"外接设备 PhysicalDrive{i} 不并入磁盘列表（USB 桥接多不支持 SMART）");
+                    }
+                    // FileBackedVirtual (VHD) 或查询失败的盘：一律排除（与任务管理器一致）
                     handle.Dispose();
                     continue;
                 }
@@ -435,7 +631,9 @@ namespace task_monitor
                 // Never retain the probe handle (see the class doc) — each tick reopens.
                 handle.Dispose();
                 var info = new DiskInfo(i, name, kind);
-                ApplySmartInfo(info, i);        // 新盘：立即读一次
+                // 外接盘（USB/SD）不试 SMART：桥接多不支持，每次尝试要等一串超时 → 拖启动
+                if (kind != DiskKind.Usb && kind != DiskKind.Sd)
+                    ApplySmartInfo(info, i);
                 _disks[i] = new DiskEntry
                 {
                     Info = info,
@@ -523,6 +721,23 @@ namespace task_monitor
                 info.PowerOnHours = hours;
                 info.LifePercent = usedPercent;
                 return;
+            }
+
+            // SATA / USB 移动硬盘：走 ATA SMART（2026-11-24 加）。
+            // 机械盘与 SATA SSD 没有 NVMe 健康日志，这是它们唯一能拿到 温度/通电/寿命 的路。
+            if (AtaSmart.TryRead(index, out var ata))
+            {
+                bool any = false;
+                if (ata.HasTemperature) { info.TemperatureC = ata.TemperatureC; any = true; }
+                if (ata.HasPowerOnHours) { info.PowerOnHours = (ulong)ata.PowerOnHours; any = true; }
+                if (ata.HasLife) { info.LifePercent = ata.LifePercent; any = true; }
+                if (any) return;
+            }
+            else
+            {
+                // 每次「发现磁盘」只调用一次，失败日志天然只记一次，便于现场判断是盘不支持还是代码问题
+                Logger.Info($"磁盘 PhysicalDrive{index}（{info.Name}）SMART 不可读："
+                            + "ATA 与存储层两条通道都失败（USB 桥接或不支持 SMART 的盘，属正常）");
             }
             info.TemperatureC = QueryTemperatureC(index);   // 兜底：只有温度
         }
@@ -624,8 +839,9 @@ namespace task_monitor
             finally { h?.Dispose(); }
         }
 
-        private static bool TryClassify(SafeFileHandle handle, int index, out string name, out DiskKind kind)
+        private static bool TryClassify(SafeFileHandle handle, int index, out string name, out DiskKind kind, out bool isExternal)
         {
+            isExternal = false;
             name = null;
             kind = DiskKind.Unknown;
 
@@ -637,7 +853,7 @@ namespace task_monitor
             switch (busType)
             {
                 case DiskInterop.BusTypeScm: kind = DiskKind.Scm; return true;
-                case DiskInterop.BusTypeUsb: kind = DiskKind.Usb; return true;
+                case DiskInterop.BusTypeUsb: kind = DiskKind.Usb; return true;   // 2026-11-24 回滚：外接盘照旧并入列表（用户要求整盘一排显示）
                 case DiskInterop.BusTypeSd: kind = DiskKind.Sd; return true;
             }
 
@@ -695,6 +911,34 @@ namespace task_monitor
                     query, (uint)query.Length, buf, (uint)buf.Length, out _, IntPtr.Zero))
                 return null;
             return buf[0x08] != 0;
+        }
+
+        /// <summary>按 sorted 里的顺序把每盘历史拍成数组（详情页按盘号查）。</summary>
+        private double[][] BuildHistories(List<int> sorted)
+        {
+            var all = new double[sorted.Count][];
+            for (int i = 0; i < sorted.Count; i++) all[i] = _disks[sorted[i]].History.ToArray();
+            return all;
+        }
+
+        /// <summary>各盘符的「剩余 / 总量」；查不到就跳过该盘符。</summary>
+        private static (string text, long[] bar) FormatVolumes(string driveLetters)
+        {
+            if (string.IsNullOrEmpty(driveLetters)) return ("", null);
+            var parts = new List<string>(2);
+            long[] bar = null;
+            foreach (var raw in driveLetters.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string root = raw.TrimEnd(':') + ":\\";
+                if (!SystemInfo.GetDiskFreeSpaceExW(root, out ulong freeUser, out ulong total, out _)) continue;
+                if (total == 0) continue;
+                double totalGb = total / 1073741824.0;
+                double freeGb = freeUser / 1073741824.0;
+                parts.Add($"{raw.TrimEnd(':')}盘 剩 {freeGb:F0}/{totalGb:F0} GB");   // 分区按大众叫法写"C盘"
+                if (bar == null)     // 横条只画第一个分区（多分区时文字里都列出来）
+                    bar = new long[] { (long)(total - freeUser), 0L, 0L, (long)freeUser };
+            }
+            return (string.Join(" · ", parts), bar);
         }
     }
 }

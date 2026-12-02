@@ -79,6 +79,61 @@ namespace task_monitor
 
         private string _dedicatedText = "--";
         /// <summary>"1.2 / 8.0 GB" — resident local-segment bytes over the Taskmgr-style cap.</summary>
+        // 数值版（画「专用 / 共享 GPU 内存」横条用，2026-11-23）：单位字节，0 表示不可用
+        public long DedicatedUsedBytes { get; private set; }
+        public long DedicatedTotalBytes { get; private set; }
+        public long SharedUsedBytes { get; private set; }
+
+        internal void SetMemoryBytes(long dedUsed, long dedTotal, long shUsed)
+        {
+            DedicatedUsedBytes = dedUsed;
+            DedicatedTotalBytes = dedTotal;
+            SharedUsedBytes = shUsed;
+            Notify(nameof(DedicatedBar));
+            Notify(nameof(SharedBar));
+        }
+
+        // 横条要的「使用中 / 已修改 / 备用 / 空余」四段（后两段恒 0，末段是剩余量）
+        public long[] DedicatedBar => new[]
+        {
+            DedicatedUsedBytes, 0L, 0L,
+            Math.Max(0L, DedicatedTotalBytes - DedicatedUsedBytes)
+        };
+
+        public long[] SharedBar => new[]
+        {
+            SharedUsedBytes, 0L, 0L,
+            Math.Max(0L, SharedTotalBytes - SharedUsedBytes)
+        };
+
+        /// <summary>横条里的百分比文字（2026-11-24）。</summary>
+        public string DedicatedPercentText
+            => DedicatedTotalBytes <= 0 ? "" : $"{(DedicatedUsedBytes * 100.0 / DedicatedTotalBytes):F0}%";
+
+        public string SharedPercentText
+            => SharedTotalBytes <= 0 ? "" : $"{(SharedUsedBytes * 100.0 / SharedTotalBytes):F0}%";
+
+        /// <summary>视图在 ApplyTheme 里写入：深色主题下文字恒为白色。</summary>
+        public bool IsDark { get; private set; }
+
+        /// <summary>专门给 XAML 的"要不要白字"：黑夜恒白，白天看是否压在填充上。</summary>
+        public bool DedicatedWhite => IsDark || DedicatedOnFill;
+        public bool SharedWhite => IsDark || SharedOnFill;
+
+        private bool DedicatedOnFill
+            => DedicatedTotalBytes > 0 && DedicatedUsedBytes * 100L / DedicatedTotalBytes >= 45;
+        private bool SharedOnFill
+            => SharedTotalBytes > 0 && SharedUsedBytes * 100L / SharedTotalBytes >= 45;
+
+        internal void SetDark(bool dark)
+        {
+            if (IsDark == dark) return;
+            IsDark = dark;
+            Notify(nameof(IsDark));
+            Notify(nameof(DedicatedWhite));
+            Notify(nameof(SharedWhite));
+        }
+
         public string DedicatedText
         {
             get => _dedicatedText;
@@ -92,6 +147,59 @@ namespace task_monitor
             get => _sharedText;
             internal set { if (_sharedText != value) { _sharedText = value; Notify(nameof(SharedText)); } }
         }
+
+        // 功耗（2026-11-24）：NVML 读 N 卡；_powerValid=false → 详情页显示 "--"
+        private double _powerWatts;
+        private bool _powerValid;
+        public double PowerWatts
+        {
+            get => _powerValid ? _powerWatts : double.NaN;
+            internal set
+            {
+                bool valid = !double.IsNaN(value);
+                if (_powerValid == valid && (!valid || Math.Abs(_powerWatts - value) < 0.05)) return;
+                _powerWatts = valid ? value : 0;
+                _powerValid = valid;
+                Notify(nameof(PowerWatts));
+                Notify(nameof(PowerText));
+            }
+        }
+        public string PowerText => _powerValid ? $"{_powerWatts:F1} W" : "--";
+
+        // 风扇转速 / 显存带宽利用率（2026-11-24 加）：同样用有效位，struct 不能写字段初值
+        private double _fanPercent;
+        private bool _fanValid;
+        public double FanPercent
+        {
+            get => _fanValid ? _fanPercent : double.NaN;
+            internal set
+            {
+                bool valid = !double.IsNaN(value);
+                if (_fanValid == valid && (!valid || Math.Abs(_fanPercent - value) < 0.5)) return;
+                _fanPercent = valid ? value : 0;
+                _fanValid = valid;
+                Notify(nameof(FanPercent));
+                Notify(nameof(FanText));
+            }
+        }
+        public string FanText => _fanValid ? $"{_fanPercent:F0}%" : "--";
+
+        private double _memUtilPercent;
+        private bool _memUtilValid;
+        public double MemUtilPercent
+        {
+            get => _memUtilValid ? _memUtilPercent : double.NaN;
+            internal set
+            {
+                bool valid = !double.IsNaN(value);
+                if (_memUtilValid == valid && (!valid || Math.Abs(_memUtilPercent - value) < 0.5)) return;
+                _memUtilPercent = valid ? value : 0;
+                _memUtilValid = valid;
+                Notify(nameof(MemUtilPercent));
+                Notify(nameof(MemUtilText));
+            }
+        }
+        public string MemUtilText => _memUtilValid ? $"{_memUtilPercent:F0}%" : "--";
 
         private void Notify(string propertyName)
             => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
@@ -122,6 +230,7 @@ namespace task_monitor
     /// </summary>
     internal struct GpuSample
     {
+
         public bool Available;                  // false → overlay keeps the "--" placeholder
         public double HeadlinePercent;          // 0–100, per the 显示方式 setting (MetricDisplayMode)
         public double[] History;                // recent HeadlinePercent (oldest→newest), for the chart
@@ -380,6 +489,11 @@ namespace task_monitor
                 tempCelsius = tempMax;
             }
 
+            // 功耗：NVML 按设备枚举，取第一块 N 卡（读不到 = NaN，界面显示 --）
+            bool powerRead = NvmlInterop.TryReadPower(out double powerWatts);
+            bool fanRead = NvmlInterop.TryReadFanPercent(out double fanPercent);
+            bool memUtilRead = NvmlInterop.TryReadMemoryUtil(out double memUtilPercent);
+
             _history.Enqueue(headline);
             while (_history.Count > MaxHistory) _history.Dequeue();
 
@@ -388,7 +502,27 @@ namespace task_monitor
             var gpus = new List<GpuInfo>(_adapters.Count);
             var sorted = new List<AdapterEntry>(_adapters.Values);
             sorted.Sort((a, b) => a.SortOrder.CompareTo(b.SortOrder));
-            foreach (var entry in sorted) gpus.Add(entry.Info);
+            bool powerAssigned = false;
+            foreach (var entry in sorted)
+            {
+                gpus.Add(entry.Info);
+                bool isNvidia = entry.Info.Name != null
+                                && entry.Info.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isNvidia && !powerAssigned)
+                {
+                    entry.Info.PowerWatts = powerRead ? powerWatts : double.NaN;
+                    entry.Info.FanPercent = fanRead ? fanPercent : double.NaN;
+                    entry.Info.MemUtilPercent = memUtilRead ? memUtilPercent : double.NaN;
+                    powerAssigned = true;
+                }
+                else
+                {
+                    // 非 N 卡 / 第二块卡：NVML 读到的数字挂不上去，一律不显示
+                    entry.Info.PowerWatts = double.NaN;
+                    entry.Info.FanPercent = double.NaN;
+                    entry.Info.MemUtilPercent = double.NaN;
+                }
+            }
 
             return new GpuSample
             {
@@ -468,8 +602,18 @@ namespace task_monitor
                 }
                 else
                 {
-                    entry.Info.TemperatureCelsius = float.NaN;
-                    entry.Info.TemperatureText = "--";
+                    // 老卡兜底（2026-11-24）：DXCore 温度在 Maxwell/Kepler 上常不支持，
+                    // 退回 NVML（仅 N 卡；A 卡/核显仍显示 --）
+                    if (NvmlInterop.TryReadTemperature(out double nvTemp))
+                    {
+                        entry.Info.TemperatureCelsius = (float)nvTemp;
+                        entry.Info.TemperatureText = GpuTempText.Format((float)nvTemp, _tempFahrenheit);
+                    }
+                    else
+                    {
+                        entry.Info.TemperatureCelsius = float.NaN;
+                        entry.Info.TemperatureText = "--";
+                    }
                 }
 
                 // Memory: resident bytes per segment group + Taskmgr's display totals.
@@ -489,6 +633,7 @@ namespace task_monitor
                 long dedicatedTotal = entry.IsIntegrated && dedicatedUsed == 0 ? 0 : entry.DedicatedCapBytes;
                 entry.Info.DedicatedText = $"{ToGb(dedicatedUsed)} / {ToGb(dedicatedTotal)} GB";
                 entry.Info.SharedText = $"{ToGb(sharedUsed)} / {ToGb(entry.Info.SharedTotalBytes)} GB";
+                entry.Info.SetMemoryBytes(dedicatedUsed, dedicatedTotal, sharedUsed);
 
                 entry.Failures = 0;
             }

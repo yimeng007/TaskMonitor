@@ -324,7 +324,9 @@ namespace task_monitor
         // spelling out that the value is that half's peak (its independent scale ceiling).
         private void DrawScaleLabel(DrawingContext dc, double h, double peak, bool up, double pixelsPerDip)
         {
-            string text = (up ? "↑ 峰值 " : "↓ 峰值 ") + NetRateFormatter.Format((long)Math.Round(peak));
+            // 2026-11-24：数值过百时去掉小数 —— 原来 "395.8 KB/s" 这类长串在 360px 宽度下
+            // 会和右侧的实时速率标签挤在一起（反馈"数字位数过长"）。
+            string text = (up ? "↑ 峰值 " : "↓ 峰值 ") + FormatPeak(peak);
             const double size = 10;
             var typeface = new Typeface(SystemFonts.MessageFontFamily,
                 FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
@@ -487,6 +489,19 @@ namespace task_monitor
             double r = Math.Min(FrameCornerRadius, Math.Min(w, h) / 2.0);
             var rect = new Rect(inset, inset, w - inset * 2, h - inset * 2);
             dc.DrawRoundedRectangle(null, framePen, rect, r, r);
+        }
+
+        /// <summary>峰值文本：≥100 时不带小数，尽量短（宽度有限）。</summary>
+        private static string FormatPeak(double bytes)
+        {
+            long v = (long)Math.Round(bytes);
+            if (v < 100 * 1024) return NetRateFormatter.Format(v);
+            // 拆成「数字 + 单位」，把数字取整
+            string s = NetRateFormatter.Format(v);
+            int sp = s.IndexOf(' ');
+            if (sp <= 0) return s;
+            if (!double.TryParse(s.Substring(0, sp), out double num)) return s;
+            return num.ToString("F0") + s.Substring(sp);
         }
     }
 }

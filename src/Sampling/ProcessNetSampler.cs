@@ -62,7 +62,6 @@ namespace task_monitor
 
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
-        private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
 
         private bool _available;
         private IntPtr _srumModule = IntPtr.Zero;
@@ -374,7 +373,11 @@ namespace task_monitor
             rows.Sort((a, b) =>
             {
                 int c = b.Total.CompareTo(a.Total);
-                return c != 0 ? c : a.Pid.CompareTo(b.Pid);
+                if (c != 0) return c;
+                // 2026-12-02：同为 0 B/s 时，Clash 行（Pid=0）原来因 Pid 最小而排在最前，
+                // 看起来像"占位"。改成 SRUM 行优先，再按 Pid。
+                int sys = (a.ClashPath == null ? 0 : 1).CompareTo(b.ClashPath == null ? 0 : 1);
+                return sys != 0 ? sys : a.Pid.CompareTo(b.Pid);
             });
 
             // mergeByPath (设置 → 合并相同程序): no early TopN break — same-path
@@ -420,27 +423,11 @@ namespace task_monitor
             return $"PID {pid}";
         }
 
-        // Cached per PID across ticks. Returns null for processes we can't open (protected/
-        // system/dead) — the UI shows its default icon and "PID {pid}" name for those.
-        // The kernel ImageName from the walk validates the cache: Windows recycles PIDs, and
-        // without the check a recycled PID kept the DEAD process's exe path — the row then
-        // showed the right name (the name comes from the walk) with the previous process's
-        // icon. Same guard as ProcessCpuSampler.ResolveExePath.
         private string ResolveExePath(int pid, Dictionary<int, string> pidToName)
         {
-            if (pid < 0) return null;
-
             string imageFileName = null;
             pidToName?.TryGetValue(pid, out imageFileName);
-
-            if (_exeByPid.TryGetValue(pid, out string cached) &&
-                (cached == null || string.IsNullOrEmpty(imageFileName) ||
-                 cached.EndsWith(imageFileName, StringComparison.OrdinalIgnoreCase)))
-                return cached;
-
-            string path = SystemInfo.QueryProcessImageFileName(pid);
-            _exeByPid[pid] = path;
-            return path;
+            return ProcessPathCache.Resolve(pid, imageFileName);
         }
     }
 }

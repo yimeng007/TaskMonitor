@@ -100,6 +100,24 @@ namespace task_monitor
             Reconcile();
         }
 
+        /// <summary>极速停止（关机/注销）：只发停止信号，不 Join 覆盖层线程。</summary>
+        public void StopFast()
+        {
+            _stopping = true;
+            _started = false;
+            try { _catalogTimer.Stop(); } catch { }
+            try { _reconcileDebounce.Stop(); } catch { }
+            try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+
+            Entry[] entries;
+            lock (_sync) entries = _entries.ToArray();
+            foreach (var entry in entries)
+            {
+                entry.Desired = false;
+                try { entry.Window.RequestStop(); } catch { }
+            }
+        }
+
         public void StopAll()
         {
             if (!_ui.CheckAccess())
@@ -122,11 +140,12 @@ namespace task_monitor
             RefreshWindows();
             foreach (var entry in entries)
             {
-                // 300ms 足够让正常退出走完；覆盖层线程都是 IsBackground=true，
-                // 即使没等到也会随进程结束，不存在滞留风险。原来 1000ms 让退出手感发黏。
-                // Debug 而非 Warn：超时是"没等到"，不是"出错"；进程退出时线程随之中止。
-                if (entry.Thread != null && entry.Thread.IsAlive && !entry.Thread.Join(300))
-                    Logger.Debug($"覆盖层线程退出等待超时：{entry.Id}");
+                // 120ms 足够正常退出走完（实测 10~27ms）；线程都是 IsBackground=true，没等到也会
+                // 随进程结束。但超时意味着 TeardownOverlay 可能没跑完 → 任务按钮带可能保持收缩，
+                // 所以用 WARN 并把后果写进消息，别再让这条线索只躺在 Debug 里（B11/B12）。
+                if (entry.Thread != null && entry.Thread.IsAlive && !entry.Thread.Join(120))
+                    Logger.WarnOnce("overlay-stop-timeout-" + entry.Id,
+                        $"覆盖层线程退出等待超时（{entry.Id}）——TeardownOverlay 可能未跑完，任务按钮带可能保持收缩");
             }
         }
 
@@ -590,6 +609,8 @@ namespace task_monitor
             };
             window.RightClickRequested = () => RightClickRequested?.Invoke();
             window.SetPlacement(_onLeft, _anchor);
+            Logger.Debug($"覆盖层位置：onLeft={_onLeft} anchor={_anchor}"
+                       + (_anchor == 2 ? "（托盘侧）" : _anchor == 1 ? "（开始按钮旁）" : "（最左端）"));
             window.SetCompactLayout(_compactLayout);
             window.SetShowSeparators(_showSeparators);
             window.SetOverlayUsageGraph(_overlayUsageGraph);

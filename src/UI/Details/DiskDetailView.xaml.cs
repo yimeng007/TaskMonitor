@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.Windows;
@@ -27,6 +28,16 @@ namespace task_monitor
         // Current sampling cadence (from each snapshot) — the "N 秒前" history tooltip
         // scales its tick offset by it (settings 采样间隔).
         private int _intervalMs = 1000;
+        private bool _aggregate = true;   // 汇总开关：true=所有盘合计，false=按选中标签单盘
+
+        // 开关的「运行期记忆」（2026-11-23 要求）： 关掉详情窗再打开 → 保持上次选择；程序退出/重启 → 静态字段随进程消失，自动回到默认「汇总」。 故意不写进 settings.yaml —— 用户要的是「这一轮记得，下次开机重置」，不是长期偏好。
+        private static bool s_aggregateSession = true;
+        private bool _aggregateReady;   // 构造完成前忽略 Toggled（否则初始化会把记忆写坏）
+        // 选中的盘号（2026-11-23 要求）：关窗再开要停在刚才那块盘，别自动跳回 C:。
+        // 与「汇总」开关同策略 —— 只在本次运行内记住，进程退出即重置（-1 = 用第一块）。
+        private static int s_diskIndexSession = -1;
+        private SystemSnapshot _lastSnapshot;   // 最近一帧：切标签时立刻重画，不等下一秒
+        private bool _hasSnapshot;
 
         // Header slot the shell parks its pin toggle in (IDetailView).
         public ContentControl PinSlot => PinSlotHost;
@@ -38,6 +49,15 @@ namespace task_monitor
             // Same pivot-style flaw as the GPU view: the invisible Previous scroll button
             // covers the first tab's left 20px and swallows clicks (see helper).
             PivotNavButtonFix.Apply(DiskTabs);
+
+            // 恢复本次运行里的选择（首次打开 = 默认汇总）。
+            // 顺序很关键：先设 _aggregate，再设开关，最后才把 _ready 打开 ——
+            // 否则 InitializeComponent / IsOn 的初始赋值会触发 Toggled，把记忆写成 true。
+            _aggregate = s_aggregateSession;
+            // 只在"和 XAML 初值不同"时才赋值：相同则不触发 Toggled、也不会播 thumb 动画
+            //（2026-11-29 实测反馈）
+            if (AggregateSwitch.IsOn != _aggregate) AggregateSwitch.IsOn = _aggregate;
+            _aggregateReady = true;
 
             ApplyTheme(dark);
 
@@ -51,32 +71,65 @@ namespace task_monitor
 
             ProcessListTip.Attach(DiskProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(DiskProcessList);
-        }
+
+            // 标签左右箭头原来一次只挪一小段（ScrollViewer 默认 SmallChange），
+            // 盘多时要点很多下 —— 放大到「约两个标签宽」，一次挪一截（2026-11-24）
+            Loaded += (s2, e2) =>
+            {
+                var bar = FindHeaderScrollBar(DiskTabs);
+                if (bar != null) { bar.SmallChange = 96; bar.LargeChange = 96; }
+            };
+
+            // 切标签立即重画（2026-11-23）：原来只有每秒的 Refresh 会更新曲线，
+            // 点 C:/D:/E: 之后要等下一拍才变 —— 单盘模式下会「慢一步」。
+            DiskTabs.SelectionChanged += (s2, e) =>
+            {
+                if (DiskTabs.SelectedItem is DiskInfo picked) s_diskIndexSession = picked.Index;   // 记住这块盘
+                if (!_aggregate && _hasSnapshot) ApplyHistory(_lastSnapshot);
+            };
+        
+            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            FollowTip.Enable(this);
+}
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
-            _intervalMs = s.SampleIntervalMs;   // the history tooltip scales tick offsets by it
-            DiskHeaderPercentText.Text = $"{s.DiskPercent:F0}%";
+            _intervalMs = s.SampleIntervalMs;
+            ChartPercentText.Text = $"{s.DiskPercent:F0}%";   // 图表内百分比（2026-11-24）
 
-            // 60-tick history, null-padded during warm-up (same shape as CPU/RAM history).
-            const int HistoryCapacity = 60;
-            int histCount = s.DiskHistory?.Length ?? 0;
-            var historyValues = new double?[HistoryCapacity];
-            for (int i = 0; i < HistoryCapacity; i++)
-                historyValues[i] = i < HistoryCapacity - histCount ? (double?)null : s.DiskHistory[i - (HistoryCapacity - histCount)];
-            DiskHistoryChart.Values = historyValues;
+            // 外接设备提示（2026-11-24 回滚后恒为 0，行自动隐藏；代码保留，以后要再隐藏直接改回来即可）
+            if (s.DiskExternalHidden > 0)
+            {
+                ExternalDiskRow.Visibility = Visibility.Visible;
+                ExternalDiskRow.Text = $"另有 {s.DiskExternalHidden} 个外接设备未显示"
+                                     + "（USB 桥接多不支持 SMART，单独列出意义不大）";
+            }
+            else ExternalDiskRow.Visibility = Visibility.Collapsed;   // the history tooltip scales tick offsets by it
+            _lastSnapshot = s;
+            _hasSnapshot = true;
+            ApplyHistory(s);
 
             // Keep the open tooltip in lockstep with this per-second refresh.
             _tip.Refresh();
 
-            // Per-disk tabs: the DiskInfo objects are long-lived and update themselves via
-            // INotifyPropertyChanged, so ItemsSource is only (re)set when the disk SET
-            // changes — the selected tab and its content survive every per-second tick.
-            if (TabsNeedRebind(s.Disks))
+            // Per-disk tabs: the DiskInfo objects are long-lived and update themselves via INotifyPropertyChanged, so ItemsSource is only (re)set when the disk SET changes — the selected tab and its content survive every per-second tick. 2026-11-24：内置盘进标签、外接设备进下面的「外部存储」块
+            var internalDisks = s.Disks.Where(d => !d.IsExternal).ToList();
+            var externalDisks = s.Disks.Where(d => d.IsExternal).ToList();
+            ExternalSection.Visibility = externalDisks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (externalDisks.Count > 0)
+                ExternalList.ItemsSource = externalDisks;
+
+            if (TabsNeedRebind(internalDisks))
             {
-                int sel = DiskTabs.SelectedIndex;
-                DiskTabs.ItemsSource = s.Disks;
-                DiskTabs.SelectedIndex = sel >= 0 && sel < s.Disks.Count ? sel : 0;
+                DiskTabs.ItemsSource = internalDisks;
+
+                // 优先回到「记住的那块盘」（按盘号找，热插拔后下标会变）；
+                // 找不到（盘拔走了）就退回第一块。
+                int target = -1;
+                for (int i = 0; i < internalDisks.Count; i++)
+                    if (internalDisks[i].Index == s_diskIndexSession) { target = i; break; }
+                if (target < 0) target = 0;
+                DiskTabs.SelectedIndex = target;
             }
 
             // Per-process list: resolve each row's icon (cache-backed) and bind.
@@ -102,9 +155,7 @@ namespace task_monitor
         // ---------- Theming: tooltip surfaces + paint the chart with the iNKORE accent ----------
         public void ApplyTheme(bool dark)
         {
-            HistoryTipBorder.Background = dark
-                ? new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20))
-                : new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3));
+            TipChrome.ApplyBackground(HistoryTipBorder, dark);
 
             ApplyChartTheme();
         }
@@ -121,6 +172,73 @@ namespace task_monitor
             // A theme switch re-instantiates the TabControl's template, which drops the
             // pivot hit-test fix (see PivotNavButtonFix).
             PivotNavButtonFix.Reapply(DiskTabs);
+        }
+
+        /// <summary>当前该画哪条曲线：汇总 → 合计历史；单盘 → 选中标签那块盘的历史。</summary>
+        private double[] PickSeries(SystemSnapshot s)
+        {
+            if (_aggregate) return s.DiskHistory;
+
+            if (DiskTabs.SelectedItem is DiskInfo info
+                && s.DiskHistoryIndices != null && s.DiskHistories != null)
+            {
+                for (int i = 0; i < s.DiskHistoryIndices.Length && i < s.DiskHistories.Length; i++)
+                {
+                    if (s.DiskHistoryIndices[i] != info.Index) continue;
+                    var h = s.DiskHistories[i];
+                    if (h != null && h.Length > 0) return h;
+                    break;
+                }
+            }
+            return s.DiskHistory;   // 单盘历史还没攒够 → 先显示合计，别空着
+        }
+
+        private void AggregateSwitch_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (!_aggregateReady) return;      // 初始化阶段的赋值不算用户操作
+            _aggregate = AggregateSwitch.IsOn;
+            s_aggregateSession = _aggregate;   // 记住，直到进程退出
+
+            // 立刻重画（2026-11-24）：原来只改标志位，曲线要等下一秒的 Refresh 才换 ——
+            // 观感是"开关慢半拍"。跟切标签一样，用最近一帧快照直接重画。
+            if (_hasSnapshot) ApplyHistory(_lastSnapshot);
+        }
+
+        /// <summary>按当前「汇总/单盘」与选中标签，重画右上数字与曲线（切标签时立即调用）。</summary>
+        private void ApplyHistory(SystemSnapshot s)
+        {
+            // 关掉「汇总」时，右上数字也换成选中那块盘的，和曲线保持一致
+            double pct = s.DiskPercent;
+            if (!_aggregate && DiskTabs.SelectedItem is DiskInfo selectedDisk) pct = selectedDisk.UtilPercent;
+            DiskHeaderPercentText.Text = $"{pct:F0}%";
+
+            // 60-tick history, null-padded during warm-up (same shape as CPU/RAM history).
+            const int HistoryCapacity = 60;
+            double[] series = PickSeries(s);
+            int histCount = series?.Length ?? 0;
+            var historyValues = new double?[HistoryCapacity];
+            for (int i = 0; i < HistoryCapacity; i++)
+                historyValues[i] = i < HistoryCapacity - histCount
+                    ? (double?)null
+                    : series[i - (HistoryCapacity - histCount)];
+            DiskHistoryChart.Values = historyValues;
+        }
+
+        // <summary> 在 TabControl（Pivot 样式）模板里找到横向 ScrollBar —— 左右箭头的步长由它的 SmallChange 决定，默认值很小，盘多时要点很多下（2026-11-24 放大）。 </summary>
+        private static System.Windows.Controls.Primitives.ScrollBar FindHeaderScrollBar(DependencyObject root)
+        {
+            if (root == null) return null;
+            int n = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < n; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is System.Windows.Controls.Primitives.ScrollBar bar
+                    && bar.Orientation == Orientation.Horizontal)
+                    return bar;
+                var found = FindHeaderScrollBar(child);
+                if (found != null) return found;
+            }
+            return null;
         }
     }
 }

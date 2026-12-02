@@ -20,7 +20,7 @@ namespace task_monitor
     {
         // 与库 1.0.5 默认手感等价的趋近速率：k = -144·ln(friction)（两模型同为指数趋近，数学上等价）。
         // 精确模式 = PreciseModeFriction 0.88 → k≈18.4/s；滚轮 = Smoothness 0.78 → friction 0.9358 → k≈9.55/s。
-        // （用户反馈过"不跟手"试过加快，最终要求回默认 —— 与库的分歧只剩下方的稳定态修复。）
+        // （反馈过"不跟手"试过加快，最终要求回默认 —— 与库的分歧只剩下方的稳定态修复。）
         private const double PreciseApproachRate = 18.4; // 1/s
         private const double WheelApproachRate = 9.55;   // 1/s
         private const double StopDistance = 0.5;         // px

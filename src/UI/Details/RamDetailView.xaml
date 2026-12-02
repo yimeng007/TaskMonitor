@@ -11,7 +11,7 @@
         <local:BytesToSizeConverter x:Key="BytesToSize" />
     </UserControl.Resources>
 
-    <ikw:SimpleStackPanel Spacing="12">
+    <ikw:SimpleStackPanel Spacing="8">
 
         <!-- Header: metric icon (same glyph as the settings nav item) + 内存 label +
              pin slot (DetailWindow parks its pin toggle here, right of the title,
@@ -24,13 +24,13 @@
                            VerticalAlignment="Center" />
                 <ContentControl x:Name="PinSlotHost" VerticalAlignment="Center" Margin="4,0,0,0" />
             </StackPanel>
-            <TextBlock x:Name="RamHeaderPercentText"
+            <TextBlock ToolTip="当前内存使用率（已用 / 总容量）" x:Name="RamHeaderPercentText"
                        FontSize="22"
                        HorizontalAlignment="Right" VerticalAlignment="Center" />
         </Grid>
 
         <!-- Overall RAM history area chart -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0,4" Height="124">
+        <Border Background="Transparent" BorderThickness="0" Padding="0" Height="124">
             <local:UsageHistoryChart x:Name="RamHistoryChart" Background="Transparent" />
         </Border>
 
@@ -40,10 +40,11 @@
         </Border>
 
         <!-- Task Manager memory breakdown (使用中/已压缩, 已提交, 可用, 已缓存, 分页/非分页缓冲池) -->
-        <ikw:SimpleStackPanel Spacing="8" Margin="0,2,0,0">
+        <ikw:SimpleStackPanel Spacing="8">
 
             <!-- Row 1 (full width): 使用中(已压缩)  16.6 GB (1.0 GB) -->
-            <TextBlock FontSize="12">
+            <TextBlock FontSize="12"
+                       ToolTip="已占用的物理内存；括号内是其中被压缩的部分（压缩页可被系统回收，换取容量）">
                 <Run Text="使用中(已压缩)：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <Run x:Name="InUseValueRun" Text="—" />
             </TextBlock>
@@ -54,11 +55,13 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="2*" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" FontSize="12">
+                <TextBlock Grid.Column="0" FontSize="12" Margin="0,0,16,0"
+                       ToolTip="可立即分配给程序的内存（含备用页）">
                     <Run Text="可用：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <Run x:Name="AvailableValueRun" Text="—" />
                 </TextBlock>
-                <TextBlock Grid.Column="1" FontSize="12">
+                <TextBlock Grid.Column="1" FontSize="12"
+                       ToolTip="已承诺给程序与系统的虚拟内存 / 上限（上限 = 物理内存 + 页面文件）">
                     <Run Text="已提交：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <Run x:Name="CommittedValueRun" Text="—" />
                 </TextBlock>
@@ -66,32 +69,89 @@
 
             <!-- Row 3: 已缓存 / 分页池 / 非分页池
                  用 WrapPanel，**按「标签：值」整块换行**（2026-11-16 定）：
-                 - 宽度够 → 三个字段排成一行，字段之间靠 12px 外边距分隔，不靠空格撑
+                 - 宽度够 → 三个字段排成一行，字段之间靠 16px 外边距分隔、折行后行距 6px，不靠空格撑
                  - 宽度不够（例如 1024×768 的虚拟机、弹窗更窄）→ 整个字段折到下一行，
                    **不会出现「403.0 MB非分页池」叠字，也不会把「184.0 MB」的 B 裁掉**
                  网格分列方案全部放弃：三列等宽会压字、首列 Auto 会裁末列，
                  根因是三个字段总宽本来就贴着容器宽度。 -->
-            <WrapPanel Orientation="Horizontal">
-                <TextBlock FontSize="12" Margin="0,0,12,0">
+            <!-- 底边距 -6 是刻意的：子项各带 6px 下边距用来撑开折行后的行距，
+                 用负边距把它抵掉，免得最后一行下方多出一截（2026-11-23 调间距） -->
+            <!-- 内存明细（2026-11-24 重做第 2 版）：两列固定网格。
+                 为什么不用单 TextBlock 折行：中文可在任意字间断行，窄窗时「非分页池」会被劈成
+                 「非分页 / 池：1.3 GB」。改成网格 + TextTrimming：放不下就省略号，不会断词。 -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Grid.Column="0" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"
+                       ToolTip="备用页 + 已修改页（任务管理器的 Cached 口径）">
                     <Run Text="已缓存：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <Run x:Name="CachedValueRun" Text="—" />
                 </TextBlock>
-                <TextBlock FontSize="12" Margin="0,0,12,0">
+                <TextBlock Grid.Row="0" Grid.Column="1" FontSize="12" TextTrimming="CharacterEllipsis"
+                       ToolTip="内核可换出到页面文件的内存">
                     <Run Text="分页池：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <Run x:Name="PagedPoolValueRun" Text="—" />
                 </TextBlock>
-                <TextBlock FontSize="12">
+
+                <TextBlock Grid.Row="1" Grid.Column="0" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,8,8,0"
+                       ToolTip="内核不能换出的内存（驱动占用为主）">
                     <Run Text="非分页池：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <Run x:Name="NonPagedPoolValueRun" Text="—" />
                 </TextBlock>
-            </WrapPanel>
+                <TextBlock Grid.Row="1" Grid.Column="1" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,8,0,0"
+                       ToolTip="已改动、等待写回磁盘的页">
+                    <Run Text="已修改：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <Run x:Name="ModifiedValueRun" Text="—" />
+                </TextBlock>
+
+            </Grid>
+
+            <!-- Row 5（2026-11-24）：备用 | 页面文件 —— 两格并排，省掉备用独占一行 -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"
+                       ToolTip="缓存着数据、需要时可被回收的页（不计入已用）">
+                    <Run Text="备用：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <Run x:Name="StandbyValueRun" Text="—" />
+                </TextBlock>
+                <TextBlock x:Name="PagefileRow" Grid.Column="1" FontSize="12" Visibility="Collapsed" TextTrimming="CharacterEllipsis"
+                       ToolTip="页面文件（虚拟内存）已用 / 上限。长期接近上限会拖慢系统">
+                    <Run Text="页面文件：" ToolTip="页面文件（虚拟内存）已用 / 上限。内存吃紧时才有明显占用，长期接近上限会拖慢系统" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    <Run x:Name="PagefileValueRun" Text="—" />
+                </TextBlock>
+            </Grid>
+
+            <!-- Row 6：硬件保留（只有真存在才显示） -->
+            <TextBlock x:Name="HardwareReservedRow" FontSize="12" Visibility="Collapsed"
+                       ToolTip="被固件/核显/设备预留、系统无法使用的内存（常见 0.1~0.5 GB）">
+                <Run Text="硬件保留：" ToolTip="被固件/核显/设备预留、系统无法使用的内存（常见 0.1~0.5 GB）" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <Run x:Name="HardwareReservedValueRun" Text="—" />
+            </TextBlock>
+
+            <!-- Row 7：内存规格（WMI 读一次，读不到就整行不显示） -->
+            <TextBlock x:Name="SpecRow" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                       Visibility="Collapsed">
+                <Run x:Name="SpecValueRun" Text="" />
+            </TextBlock>
         </ikw:SimpleStackPanel>
 
         <!-- 高占用进程（表头 + 固定高度列表）。外层 Border/SimpleStackPanel 是原有结构，
              2026-11-16 拆「分页池」两行时被误删，此处补回。 -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0,6,0,0">
+        <Border Background="Transparent" BorderThickness="0" Padding="0,4">
             <ikw:SimpleStackPanel Spacing="6">
-                <Grid>
+                <Grid Margin="0,0,2,0">
                     <TextBlock Text="高占用进程" FontSize="12"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <TextBlock Text="内存" FontSize="12" HorizontalAlignment="Right"
@@ -111,11 +171,11 @@
                     <ItemsControl x:Name="ProcessList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Grid Margin="0,5">
+                                <Grid Margin="0,5,2,5">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="64" />
                                     </Grid.ColumnDefinitions>
                                     <Image Grid.Column="0" Source="{Binding Icon}"
                                            Width="16" Height="16" VerticalAlignment="Center" Margin="0,0,8,0"

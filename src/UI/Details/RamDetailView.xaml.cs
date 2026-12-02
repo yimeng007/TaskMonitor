@@ -48,7 +48,10 @@ namespace task_monitor
 
             ProcessListTip.Attach(ProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(ProcessList);
-        }
+        
+            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            FollowTip.Enable(this);
+}
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
@@ -64,13 +67,42 @@ namespace task_monitor
             InUseValueRun.Text = m.CompressedBytes > 0
                 ? $"{MemorySizeFormatter.Format(m.InUseBytes)} ({MemorySizeFormatter.Format(m.CompressedBytes)})"
                 : MemorySizeFormatter.Format(m.InUseBytes);
-            CommittedValueRun.Text = $"{MemorySizeFormatter.Format(m.CommittedBytes)} / {MemorySizeFormatter.Format(m.CommitLimitBytes)}";
+            // 2026-11-24：原来两处都带 GB，串太长会挤到左列「可用」上；改成 "x / y GB"
+            CommittedValueRun.Text = $"{m.CommittedBytes / 1073741824.0:F1} / {m.CommitLimitBytes / 1073741824.0:F1} GB";
             AvailableValueRun.Text = MemorySizeFormatter.Format(m.AvailableBytes);
             // Task Manager "Cached" = standby + modified (m.CachedBytes is pure standby, used
             // for the bar's 备用; the breakdown adds modified).
             CachedValueRun.Text = MemorySizeFormatter.Format(m.CachedBytes + m.ModifiedBytes);
             PagedPoolValueRun.Text = MemorySizeFormatter.Format(m.PagedPoolBytes);
             NonPagedPoolValueRun.Text = MemorySizeFormatter.Format(m.NonPagedPoolBytes);
+
+            // 备用 / 已修改（2026-11-24）：Cached 里就是备用页，Modified 单列
+            StandbyValueRun.Text = MemorySizeFormatter.Format(Math.Max(0, m.CachedBytes));
+            ModifiedValueRun.Text = MemorySizeFormatter.Format(m.ModifiedBytes);
+
+            // 页面文件（没开就隐藏整行）
+            if (s.RamPagefileTotalGb > 0.05)
+            {
+                PagefileRow.Visibility = Visibility.Visible;
+                PagefileValueRun.Text = $"{s.RamPagefileUsedGb:F1} / {s.RamPagefileTotalGb:F1} GB";
+            }
+            else PagefileRow.Visibility = Visibility.Collapsed;
+
+            // 硬件保留（笔记本核显会占几百 MB；没有就隐藏）
+            if (s.RamHardwareReservedGb > 0.05)
+            {
+                HardwareReservedRow.Visibility = Visibility.Visible;
+                HardwareReservedValueRun.Text = $"{s.RamHardwareReservedGb:F1} GB";
+            }
+            else HardwareReservedRow.Visibility = Visibility.Collapsed;
+
+            // 内存规格（WMI 读不到的机器整行隐藏，不显示"未知"）
+            if (!string.IsNullOrEmpty(s.RamSpecText))
+            {
+                SpecRow.Visibility = Visibility.Visible;
+                SpecValueRun.Text = s.RamSpecText;
+            }
+            else SpecRow.Visibility = Visibility.Collapsed;
 
             // Memory composition bar (使用中 | 已修改 | 备用 | 可用). 使用中 here is the bar's
             // in-use segment = breakdown InUse (which includes modified) minus modified; the
@@ -107,9 +139,7 @@ namespace task_monitor
         // ---------- Theming: tooltip surfaces + chart + composition bar ----------
         public void ApplyTheme(bool dark)
         {
-            HistoryTipBorder.Background = dark
-                ? new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20))
-                : new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3));
+            TipChrome.ApplyBackground(HistoryTipBorder, dark);
 
             ApplyChartTheme();
             ApplyCompositionTheme();

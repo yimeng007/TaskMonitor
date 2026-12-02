@@ -13,7 +13,7 @@
         <local:DiskKindConverter x:Key="DiskKind" />
     </UserControl.Resources>
 
-    <ikw:SimpleStackPanel Spacing="12">
+    <ikw:SimpleStackPanel Spacing="8">
 
         <!-- Header: metric icon (same glyph as the settings nav item) + 磁盘 label +
              pin slot (DetailWindow parks its pin toggle here, right of the title,
@@ -22,18 +22,35 @@
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <ui:FontIcon FontSize="24" VerticalAlignment="Center" Margin="0,3,8,0"
                              Icon="{x:Static ui:FluentSystemIcons.HardDrive_20_Regular}" />
-                <TextBlock Text="磁盘" FontSize="22"
+                <TextBlock Text="存储" FontSize="22"
                            VerticalAlignment="Center" />
                 <ContentControl x:Name="PinSlotHost" VerticalAlignment="Center" Margin="4,0,0,0" />
             </StackPanel>
-            <TextBlock x:Name="DiskHeaderPercentText"
-                       FontSize="22"
-                       HorizontalAlignment="Right" VerticalAlignment="Center" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <!-- 汇总开关（2026-11-23）：开（默认）= 看所有盘合计的曲线；
+                     关 = 下方 C:/D:/E: 标签变成切换器，点哪个看哪块盘的曲线。 -->
+                <ui:ToggleSwitch x:Name="AggregateSwitch"
+                                 IsOn="True"
+                                 OnContent="汇总" OffContent="单盘"
+                                 Margin="0,0,10,0"
+                                 VerticalAlignment="Center"
+                                 ToolTip="开：所有盘合计；关：按下方标签逐盘查看（任务栏上的数字另由「设置 → 磁盘 → 显示方式」决定）"
+                                 Toggled="AggregateSwitch_Toggled" />
+                <TextBlock x:Name="DiskHeaderPercentText"
+                           FontSize="22" VerticalAlignment="Center" />
+            </StackPanel>
         </Grid>
 
         <!-- Headline disk utilization history (per the 显示方式 setting) area chart -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0,4" Height="124">
-            <local:UsageHistoryChart x:Name="DiskHistoryChart" Background="Transparent" />
+        <Border Background="Transparent" BorderThickness="0" Padding="0" Height="124">
+            <Grid>
+                <local:UsageHistoryChart x:Name="DiskHistoryChart" Background="Transparent" />
+                <!-- 图表内的百分比（2026-11-24 要求）：当前利用率，右上角，灰色不抢眼 -->
+                <TextBlock x:Name="ChartPercentText" Text="—" FontSize="12"
+                           HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,4,0"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           IsHitTestVisible="False" />
+            </Grid>
         </Border>
 
         <!-- One pivot header per physical disk: iNKORE's Pivot style for TabControl —
@@ -69,33 +86,55 @@
                     <!-- NOTE: net48's Run.Text is NOT a dependency property (bindable only
                          on .NET Core 3.0+), so label:value rows are two TextBlocks, not
                          Runs — a binding on a Run crashes InitializeComponent. -->
-                    <ikw:SimpleStackPanel Spacing="8" Margin="0,10,0,2">
+                    <ikw:SimpleStackPanel Spacing="8">
                         <!-- Row 1 (full width): 名称 model string -->
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="名称：" FontSize="12"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="0" Text="硬盘：" FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="硬盘厂商与型号，来自设备识别字符串" />
                             <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12"
                                        TextTrimming="CharacterEllipsis" />
                         </Grid>
-                        <!-- Row 2: 类型 | 利用率 -->
+                        <!-- 容量（2026-11-24）：横条形态，与 GPU 显存条一致 -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="容量：" FontSize="12" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="各分区已用 / 总量，横条按占用比例填充" />
+                            <Grid Grid.Column="1" Margin="8,0,10,0" VerticalAlignment="Center">
+                                <!-- 百分比由条自己绘制（Label）：贴填充边界，落在较宽一侧（2026-11-24） -->
+                                <local:MemoryCompositionBar x:Name="VolumeBarControl" Height="10"
+                                                            Values="{Binding VolumeBar}"
+                                                            Label="{Binding VolumePercentText}" />
+                            </Grid>
+                            <TextBlock Grid.Column="2" Text="{Binding VolumeSpaceText}" FontSize="12"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Row 2: 利用率 | 温度（2026-11-24 调整：与 GPU 页一致，温度紧跟利用率） -->
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
-                                <TextBlock Text="类型：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Text="{Binding Kind, Converter={StaticResource DiskKind}}" FontSize="12" />
+                                <TextBlock Text="利用率：" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="磁盘忙于处理读写请求的时间占比（与任务管理器同源）" />
+                                <TextBlock Text="{Binding UtilPercent, StringFormat={}{0:F0}%}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                <TextBlock Text="利用率：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Text="{Binding UtilPercent, StringFormat={}{0:F0}%}" FontSize="12" />
+                                <TextBlock Text="温度：" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="硬盘温度，来自 NVMe/SATA 的 SMART 数据" />
+                                <TextBlock Text="{Binding TemperatureText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
                         <!-- Row 3: 读取速度 | 写入速度 -->
@@ -106,16 +145,25 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="读取速度：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="当前读取吞吐量（每秒）" />
                                 <TextBlock Text="{Binding ReadBytesPerSec, Converter={StaticResource NetRate}}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="写入速度：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="当前写入吞吐量（每秒）" />
                                 <TextBlock Text="{Binding WriteBytesPerSec, Converter={StaticResource NetRate}}" FontSize="12" />
                             </StackPanel>
                         </Grid>
-                        <!-- Row 4: 平均响应时间 | 温度（读不到显示双击横线占位，不猜值） -->
+                        <!-- Row 6（2026-11-24 加）：IOPS（读/写合并一行） -->
+                        <TextBlock FontSize="12"
+                       ToolTip="每秒读写操作次数。小文件随机读写时更关键；队列饱和时 IOPS 高但响应时间也变长">
+                            <Run Text="IOPS：" ToolTip="每秒读写操作次数。小文件随机读写时 IOPS 更关键；队列饱和时 IOPS 高但响应时间也会变长" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            <Run Text="{Binding IopsText, Mode=OneWay}" />
+                        </TextBlock>
+
+                        <!-- Row 4: 平均响应时间 | 类型（类型是静态信息，下沉到动态读数之后） -->
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -123,13 +171,15 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="平均响应时间：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="每次 I/O 请求的平均耗时。持续升高说明磁盘接近饱和" />
                                 <TextBlock Text="{Binding ResponseMs, StringFormat={}{0:F1} ms}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                <TextBlock Text="温度：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Text="{Binding TemperatureText}" FontSize="12" />
+                                <TextBlock Text="类型：" FontSize="12"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="介质类型：SSD（无寻道惩罚）或 HDD（有旋转延迟）" />
+                                <TextBlock Text="{Binding Kind, Converter={StaticResource DiskKind}}" FontSize="12" />
                             </StackPanel>
                         </Grid>
                         <!-- Row 5: 通电时长 | 剩余寿命（只有 NVMe SMART log 给，读不到显示占位横线） -->
@@ -140,19 +190,55 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="通电：" FontSize="12"
+                                           ToolTip="累计通电小时数（SMART 属性 09），可作使用年限参考"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="{Binding PowerOnHoursText}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="剩余寿命：" FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
+                                       ToolTip="剩余寿命百分比，低于 10% 建议更换。移动硬盘常读不到，显示占位属正常" />
                                 <TextBlock Text="{Binding LifePercentText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
+
                     </ikw:SimpleStackPanel>
                 </DataTemplate>
             </TabControl.ContentTemplate>
         </TabControl>
+
+        <!-- 外接设备提示（2026-11-24）：USB 盘不并入内置盘标签组，这里单独说明 -->
+        <TextBlock x:Name="ExternalDiskRow" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap"
+                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                   Visibility="Collapsed" />
+
+        <!-- 外部存储（2026-11-24）：USB 等外接设备单独一块，只显示能拿到的那几项
+             （容量/类型/读写/利用率），不混进上方内置盘标签，也不假装有 SMART） -->
+        <Border x:Name="ExternalSection" Background="Transparent" BorderThickness="0" Padding="0,4"
+                Visibility="Collapsed">
+            <ikw:SimpleStackPanel Spacing="6">
+                <TextBlock Text="外部存储" FontSize="12"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           ToolTip="外接设备只显示容量：USB 桥接的单次性能查询可能耗时数秒，做实时采样会拖慢整个程序，因此只统计内置盘的读写" />
+                <ItemsControl x:Name="ExternalList">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,2,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" FontSize="12" TextTrimming="CharacterEllipsis"
+                                           Text="{Binding Name}" />
+                                <TextBlock Grid.Column="1" FontSize="12"
+                                           Text="{Binding ExternalSummary}"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ikw:SimpleStackPanel>
+        </Border>
 
         <!-- Per-process I/O list (ReadTransferCount/WriteTransferCount deltas from the one
              process walk — total I/O bytes, dominated by disk). Ranked by read+write bytes/s.
@@ -161,25 +247,25 @@
             <ikw:SimpleStackPanel Spacing="6">
                 <!-- Header row: title left; 读取 then 写入 right-aligned, matching the row
                      columns below. -->
-                <Grid>
+                <Grid Margin="0,0,2,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="72" />
-                        <ColumnDefinition Width="14" />
-                        <ColumnDefinition Width="72" />
+                        <ColumnDefinition Width="82" />
+                        <ColumnDefinition Width="8" />
+                        <ColumnDefinition Width="82" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0" Text="高占用进程" FontSize="12"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     <TextBlock Grid.Column="1" Text="读取" FontSize="12" TextAlignment="Right"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="该进程每秒读取的字节数（按读+写合计排序）" />
                     <TextBlock Grid.Column="3" Text="写入" FontSize="12" TextAlignment="Right"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"  ToolTip="该进程每秒写入的字节数" />
                 </Grid>
                 <!-- Fixed height so the window (SizeToContent=Height) stays stable across
                      ticks; fits the top-8 rows without scrolling. TouchDragScrollViewer:
                      滚轮/触控板平滑物理 + 触屏延迟捕获拖拽 (原因见 SettingsWindow 同处注释);
                      Style 显式指回 iNKORE 隐式样式 (隐式样式不匹配派生类). -->
-                <local:TouchDragScrollViewer VerticalScrollBarVisibility="Auto" Height="216"
+                <local:TouchDragScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="216"
                                              Style="{DynamicResource {x:Type ScrollViewer}}"
                                              IsEnableSmoothManipulating="False" PanningMode="None"
                                              local:ScrollCacheDuringTouch.Enabled="True">
@@ -189,13 +275,13 @@
                     <ItemsControl x:Name="DiskProcessList">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Grid Margin="0,5">
+                                <Grid Margin="0,5,2,5">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
-                                        <ColumnDefinition Width="14" />
-                                        <ColumnDefinition Width="72" />
+                                        <ColumnDefinition Width="82" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="82" />
                                     </Grid.ColumnDefinitions>
                                     <Image Grid.Column="0" Source="{Binding Icon}"
                                            Width="16" Height="16" VerticalAlignment="Center" Margin="0,0,8,0"

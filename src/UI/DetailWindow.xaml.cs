@@ -169,67 +169,103 @@ namespace task_monitor
         }
 
         // ---------- Startup cold-start pre-warm ----------
-        /// <summary>
-        /// Builds and renders the shell plus every detail view offscreen and
-        /// non-activated, then closes. This is the app's first real WPF window, which
-        /// would otherwise pay all one-time costs — JIT of the whole show path, BAML
-        /// parse, iNKORE style/template realization, FluentWpfCore acrylic setup,
-        /// font/glyph formatting — on the user's first click. App calls this once at
-        /// startup so that click is as warm as any later one. The window never appears
-        /// (the ctor parks it at -10000,-10000) and never steals focus: unlike
-        /// <see cref="ShowColumn"/> this does no Activate / foreground steal / topmost.
-        /// </summary>
+        /// <summary>启动预热：离屏把外壳与五个详情页各建一遍再销毁，把 JIT / BAML 解析 /
+        /// 样式模板实例化 / 亚克力初始化这些一次性成本提前付掉。窗口不显示、不抢焦点
+        /// （与 ShowColumn 不同，这里没有 Activate / 置顶）。</summary>
         internal void Prewarm()
         {
-            // A pure optimization, so it must NEVER crash the app it warms up: the caller
-            // already skips it when stopping, but a mid-shutdown run is still possible from
-            // here (Dispatcher.Invoke below pumps nested frames, which can dispatch a
-            // queued Shutdown — leaving WPF's app resources half-torn-down under us;
-            // 2026-09-29's DeferredAppResourceReference NRE came from exactly that race).
+            if (!PrewarmBegin()) return;
+            try
+            {
+                for (int i = 0; PrewarmStep(i); i++) { }
+                PrewarmFinish();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("启动预热失败（仅首次点击会慢一些，已跳过）", ex);
+                try { PrewarmAbort(); } catch { }
+            }
+        }
+
+        // ---------- 分步预热（2026-11-25）----------
+        // 原来 5 个视图在 UI 线程一口气建完（实测占住约 1~2 秒），用户此时点任务栏会"没反应"。
+        // 拆成一步一个视图：每步之间让出 Dispatcher，用户可以插进来；用户一开窗就放弃剩余步骤。
+
+        // 预热用的**一次性**视图实例：只为让 XAML 模板/样式/字体在启动阶段就实例化好（
+        // 这些是后续 new 视图变快的原因）。PrewarmFinish() 会把整个数组丢掉 —— 不要指望
+        // 这里能"复用"实例，真正显示用的是 ShowColumn 里 new 出来的那一批。
+        private IDetailView[] _prewarmProbeViews;
+        private int _prewarmIndex;
+        private bool _prewarmActive;
+
+        /// <summary>预热第 0 步：把预热窗口显示到屏幕外（不抢焦点）。失败返回 false。</summary>
+        internal bool PrewarmBegin()
+        {
+            if (_prewarmActive) return true;
             try
             {
                 ShowActivated = false;
                 Show();
-                // Every view is built and laid out once — each has its own BAML, chart
-                // controls and style set, so warming only one would leave the other
-                // columns' first opens slightly cold.
-                foreach (var view in new IDetailView[]
+                _prewarmProbeViews = new IDetailView[]
                 {
                     new CpuDetailView(_dark),
                     new RamDetailView(_dark),
                     new DiskDetailView(_dark),
                     new GpuDetailView(_dark),
                     new NetDetailView(_dark),
-                })
-                {
-                    ContentHost.Content = view;
-                    // Expand templates, realize styles and format text now, then queue
-                    // behind the pending render pass so it commits before we move on.
-                    UpdateLayout();
-                    Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
-                }
-                ContentHost.Content = null;
-                // Throwaway: make Closing/Deactivated no-ops (they would ask the overlay
-                // to deselect a column this window never selected).
-                _dismissed = true;
-                Close();
+                };
+                _prewarmIndex = 0;
+                _prewarmActive = true;
+                return true;
             }
             catch (Exception ex)
             {
-                Logger.Warn("启动预热失败（仅首次点击会慢一些，已跳过）", ex);
+                Logger.Warn("预热窗口创建失败（跳过，仅首次点击慢一些）", ex);
+                return false;
             }
         }
 
-        // ---------- Bottom-anchored growth (unpinned flyout on a BOTTOM taskbar only) ----------
-        // SizeToContent=Height grows the window DOWNWARD from its Top, so a content-height
-        // change while the flyout is open (wired→wireless shows the Wi-Fi cells, the 公网
-        // IPv6 row appears…) sinks the bottom edge into a bottom taskbar. That flyout
-        // grows UPWARD instead: on every height change keep the bottom edge anchored by
-        // shifting Top by the negative delta (shrink → back down, restoring the 8px gap),
-        // clamped at the work-area top. On any other taskbar edge (top/left/right —
-        // classical taskbar only) the Top simply stays put and the window grows downward,
-        // away from the edge. Pinned windows are exempt — they're draggable, so downward
-        // growth from wherever the user put them is correct.
+        /// <summary>预热一个视图；返回 true 表示还有下一个。用户已开窗时立刻返回 false。</summary>
+        internal bool PrewarmStep(int index)
+        {
+            if (!_prewarmActive) return false;
+            try
+            {
+                if (index < 0 || index >= _prewarmProbeViews.Length) return false;
+                ContentHost.Content = _prewarmProbeViews[index];
+                UpdateLayout();     // 展开模板 / 实例化样式 / 排版文字
+                Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
+                _prewarmIndex = index + 1;
+                return _prewarmIndex < _prewarmProbeViews.Length;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("预热某个视图失败（已跳过该视图）", ex);
+                _prewarmIndex = index + 1;
+                return _prewarmIndex < _prewarmProbeViews.Length;
+            }
+        }
+
+        /// <summary>预热结束：清空内容并丢掉预热窗口。</summary>
+        internal void PrewarmFinish()
+        {
+            try
+            {
+                ContentHost.Content = null;
+                _dismissed = true;
+                Close();
+            }
+            catch { }
+            _prewarmActive = false;
+            _prewarmProbeViews = null;
+        }
+
+        /// <summary>用户抢先用窗口 / 程序要退出：放弃剩余预热并收掉窗口。</summary>
+        internal void PrewarmAbort() => PrewarmFinish();
+
+        // ---------- 底部锚定增长（任务栏在底部、未固定时）----------
+        // SizeToContent 让窗口从顶边向下长；若内容变高，底边会压进任务栏。这里按 delta 反推 Top，
+        // 让底边钉住（并把 8px 间隙还原），再夹进工作区。固定窗不适用 —— 它由用户自由摆放。
         private double _lastHeight = -1;
         // SetPinned shifts Top itself around the band's height change; the band's
         // SizeChanged arrives on the LATER async layout pass, so a plain "IsPinned"
@@ -246,8 +282,15 @@ namespace task_monitor
             _lastHeight = newHeight;
             if (Math.Abs(delta) < 0.01) return;
             if (_skipNextHeightAnchor) { _skipNextHeightAnchor = false; return; }
-            if (IsPinned) return;
-            if (_taskbarEdge != 0) return;   // non-bottom taskbar: grow downward from a fixed Top
+            // 2026-12-01（实测反馈）：把自适应高度的关键状态记一行，
+            // 便于判断是"固定窗不锚定"还是"内容已变矮但底边没跟"。
+            Logger.Debug(Logger.LogChannel.Main,
+                $"[自适应] 高度 {_lastHeight - delta:F0}→{newHeight:F0}（{delta:+0;-0}）"
+                + $" 固定={IsPinned} 任务栏边={_taskbarEdge} Top={Top:F0}"
+                + $" 内容高={ContentHost.ActualHeight:F0}");
+
+            // 固定窗也保持底边：否则内容一变矮，底边就上移留白（取消固定后尤其明显）。
+            if (_taskbarEdge != 0 && !IsPinned) return;   // 非底部任务栏的自由窗：从固定 Top 向下长
             Top -= delta;
             ClampToWorkArea(0);
         }
@@ -270,7 +313,17 @@ namespace task_monitor
             // wlanapi is location-sensitive, so this is its sole trigger; the idle sampler path
             // never calls it, which keeps the taskbar location indicator off otherwise. Prewarm
             // builds views directly (not via ShowColumn), so this never fires at startup.
-            if (column == 4) _sampling.RequestWifiDetails();
+            if (column == 4)
+            {
+                _sampling.RequestWifiDetails();      // WiFi 详情（位置敏感，只在这里触发）
+                _sampling.RequestNetworkRefresh("打开网络面板");   // 公网 IP / 延迟立刻查一次，别让三态行卡在"检测中/网关不通"
+            }
+            // 2026-11-29（反馈"CPU 页出现网络峰值文字"）：切页时**先把旧内容摘掉再挂新的**。
+            // 直接替换 Content 时，旧视图的排版结果会在这一帧里残留（窗口是亚克力无背景，
+            // 旧文字会透到新页面上），肉眼看起来就是"两个页面的文字串在一起"。
+            // 摘掉 + 立即重排，等于让这一帧先清空，再画新内容。
+            ContentHost.Content = null;
+            ContentHost.UpdateLayout();
             ContentHost.Content = _current;
 
             // Park the pin toggle in the fresh view's header slot (right of its title).
@@ -337,22 +390,10 @@ namespace task_monitor
         }
 
         // ---------- Following the floating widget's drag ----------
-        /// <summary>
-        /// Move with the floating widget while the user drags it (App wires
-        /// <see cref="TaskbarWindow.FloatingDragged"/> to this). Every open detail window is
-        /// anchored to the widget — the flyout beside its column, a pinned window wherever it
-        /// was put — so dragging the widget has to carry them along, or the pair comes apart.
-        ///
-        /// <para>Physical pixels in, physical pixels out (<c>GetWindowRect</c> + a raw
-        /// <c>SetWindowPos</c>, the same currency <see cref="PositionNearTaskbar"/> works in), so
-        /// nothing here depends on WPF's <c>Left</c>/<c>Top</c> being in step with a window this
-        /// class positions natively. The move is clamped into this window's work area
-        /// INDEPENDENTLY of the widget's own clamp: the widget is dragged to the screen edge
-        /// freely, and a formation that no longer fits deforms there rather than walking a
-        /// window off-screen (the floating keep-out settles any overlap that leaves behind —
-        /// TaskbarWindow.ComputeFloatTarget). Z-order is untouched (SWP_NOZORDER): the widget
-        /// owns its band, this window keeps its own.</para>
-        /// </summary>
+        /// <summary>跟随悬浮窗一起拖动（App 把 FloatingDragged 接过来）。
+        /// 入参与出参都是物理像素（GetWindowRect + SetWindowPos），不依赖 WPF 的 Left/Top；
+        /// 位移各自夹进工作区 —— 悬浮窗可以拖到屏幕边缘，而窗口不会被带出屏。
+        /// Z 序不动（SWP_NOZORDER）。</summary>
         internal void FollowFloatingDrag(int dxPhysical, int dyPhysical)
         {
             if (dxPhysical == 0 && dyPhysical == 0) return;
@@ -504,6 +545,10 @@ namespace task_monitor
                 Left = _prePinLeft;
                 Top = _prePinTop;
                 ClampToWorkArea(-bandDelta);
+                // 2026-12-01：固定期间内容变矮过的话，恢复 _prePinTop 后窗口比原来矮一截，
+                // 底边就浮在任务栏上方（"取消固定没自动落底"）。布局完成后再贴一次底。
+                Dispatcher.BeginInvoke(new Action(AnchorBottomToWorkArea),
+                    System.Windows.Threading.DispatcherPriority.Loaded);
             }
             Title = pinned ? (_column switch { 0 => "CPU", 1 => "内存", 2 => "磁盘", 3 => "GPU", _ => "网络" }) : "Detail";
             // Keep the overlay's pressed/selected highlight in step with the form:
@@ -523,6 +568,28 @@ namespace task_monitor
 
         // Keep the nudged window inside its monitor's work area. heightDelta is the
         // pending SizeToContent change (ActualHeight hasn't re-measured yet).
+        /// <summary>把窗口底边贴到工作区底部（留 8px 给任务栏）—— 取消固定后"自动落底"用。</summary>
+        private void AnchorBottomToWorkArea()
+        {
+            if (IsPinned) return;   // 期间又被固定了，别动
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            IntPtr mon = WindowInterop.MonitorFromWindow(hwnd, WindowInterop.MONITOR_DEFAULTTONEAREST);
+            var mi = new WindowInterop.MONITORINFO
+            {
+                cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<WindowInterop.MONITORINFO>(),
+            };
+            if (mon == IntPtr.Zero || !WindowInterop.GetMonitorInfoW(mon, ref mi)) return;
+
+            var dpi = VisualTreeHelper.GetDpi(this);
+            double workTop = mi.rcWork.top / dpi.DpiScaleY;
+            double workBottom = mi.rcWork.bottom / dpi.DpiScaleY;
+            Top = Math.Max(workTop, workBottom - 8 - ActualHeight);
+            Logger.Debug(Logger.LogChannel.Main,
+                $"[自适应] 取消固定→落底 Top={Top:F0} 高度={ActualHeight:F0}");
+        }
+
+
         private void ClampToWorkArea(double heightDelta)
         {
             var hwnd = new WindowInteropHelper(this).Handle;
@@ -550,9 +617,21 @@ namespace task_monitor
 
         private static bool IsOnInteractiveControl(DependencyObject d)
         {
+            // 固定模式下窗口整体可拖动，靠这个判断「这一下是不是点在控件上」。
+            // 2026-11-23 修：原来只认 ButtonBase / ScrollBar，iNKORE 的 ToggleSwitch
+            // 不是 ButtonBase（它直接继承 Control），于是固定后点「汇总」开关会被当成
+            // 拖动 → DragMove 抢走鼠标，开关点不动。这里把常见的输入控件都算进来。
             while (d != null)
             {
-                if (d is ButtonBase || d is ScrollBar) return true;
+                if (d is ButtonBase          // 含 ToggleButton（图钉本身就是）
+                    || d is ScrollBar
+                    || d is iNKORE.UI.WPF.Modern.Controls.ToggleSwitch
+                    || d is System.Windows.Controls.Primitives.Selector   // TabItem / ListBoxItem / ComboBox 选中项
+                    || d is System.Windows.Controls.Primitives.TextBoxBase
+                    || d is System.Windows.Controls.Primitives.Thumb
+                    || d is Slider
+                    || d is ComboBox)
+                    return true;
                 d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
             }
             return false;

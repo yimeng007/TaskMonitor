@@ -48,7 +48,7 @@
             <!-- 间距：上方 26 与上一组拉开、下方 12 托住卡片（收起时两组标题之间就是这个 12+26） -->
             <Setter Property="Margin" Value="1,0,0,6" />
             <Setter Property="Cursor" Value="Hand" />
-            <!-- 去掉点击后的虚线焦点框（2026-11-16 用户截图指出） -->
+            <!-- 去掉点击后的虚线焦点框（2026-11-16 截图发现） -->
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Focusable" Value="False" />
             <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -112,8 +112,10 @@
 
              OpenPaneLength 显式定死 240：库默认是 320，而这栏里只有「通用/外观/采样项目」
              这种两三个字的短词，320 会留下近 100 px 的空档，内容卡片被推得老远
-             （2026-11-11 用户反馈「往左移、调合理大小」）。240 刚好容纳图标 + 4 个字 + 边距。 -->
+             （2026-11-11 反馈「往左移、调合理大小」）。240 刚好容纳图标 + 4 个字 + 边距。 -->
+        <!-- 导航栏给显式底色：窗口走 Mica，首帧材质没合成时会露出黑底（左侧一条黑闪过）。 -->
         <ui:NavigationView x:Name="NavView"
+                           Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
                            IsBackButtonVisible="Collapsed"
                            IsTitleBarAutoPaddingEnabled="False"
                            OpenPaneLength="240"
@@ -196,23 +198,13 @@
                             </StackPanel>
                         </ui:SettingsCard>
 
-                        <ui:SettingsCard Header="采样间隔"
-                                         Margin="0,0,0,4">
-                            <ui:SettingsCard.HeaderIcon>
-                                <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.Timer_20_Regular}" />
-                            </ui:SettingsCard.HeaderIcon>
-                            <ComboBox x:Name="IntervalCombo" MinWidth="140" SelectionChanged="IntervalCombo_SelectionChanged">
-                                <ComboBoxItem Content="0.5 秒" />
-                                <ComboBoxItem Content="1 秒（默认）" />
-                                <ComboBoxItem Content="2 秒" />
-                            </ComboBox>
-                        </ui:SettingsCard>
-
                         <!-- 检查更新: takes effect on the NEXT startup (the check runs once per
                              launch); off also disables the 更新源 picker inside. -->
+                        <!-- 2026-12-02（用户）：这里查的是**上游原版**，不是本修改版 ——
+                             不写清楚，用户看到提示会装回上游、丢掉本版的修复。 -->
                         <ui:SettingsExpander Header="检查更新"
                                              IsExpanded="True"
-                                             Description="启动时检测是否有新版本。"
+                                             Description="启动时检测上游原版（linesoft2）是否有新版本；本修改版的新版请到本仓 Releases 查看。"
                                              Margin="0,0,0,4">
                             <ui:SettingsExpander.HeaderIcon>
                                 <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.ArrowSync_20_Regular}" />
@@ -224,6 +216,41 @@
                                         <ComboBoxItem Content="CNB" />
                                         <ComboBoxItem Content="GitHub" />
                                     </ComboBox>
+                                </ui:SettingsCard>
+                                <ui:SettingsCard Header="立即检查"
+                                                 Description="不必等下次启动，现在就去问一次（不看上面的开关）。查的同样是上面选的那个源。">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock x:Name="UpdateCheckResultText" FontSize="12"
+                                                   VerticalAlignment="Center" Margin="0,0,10,0"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        <Button x:Name="CheckNowButton" Content="检查" Click="CheckNowButton_Click" />
+                                    </StackPanel>
+                                </ui:SettingsCard>
+                            </ui:SettingsExpander.Items>
+                        </ui:SettingsExpander>
+
+                        <!-- 打开系统设置（2026-11-30 建议）：只放与功能直接相关的 3 个入口。
+                             走 ms-settings:（新版「设置」应用），不碰传统控制面板；
+                             用 explorer.exe 转交 —— 本程序是提权进程，直接启 ms-settings 会被 UWP 拒绝。 -->
+                        <ui:SettingsExpander Header="打开系统设置"
+                                             IsExpanded="False"
+                                             Description="跳到 Windows「设置」对应页面（新版设置，不是控制面板）。"
+                                             Margin="0,0,0,4">
+                            <ui:SettingsExpander.HeaderIcon>
+                                <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.Options_20_Regular}" />
+                            </ui:SettingsExpander.HeaderIcon>
+                            <ui:SettingsExpander.Items>
+                                <ui:SettingsCard Header="位置服务"
+                                                 Description="没打开时就读不到 WiFi 名称（wlanapi 返回拒绝访问）">
+                                    <Button Content="打开" Click="OpenLocationSettings_Click" />
+                                </ui:SettingsCard>
+                                <ui:SettingsCard Header="任务栏"
+                                                 Description="靠左 / 居中会影响本程序的「任务栏位置」选项是否可用">
+                                    <Button Content="打开" Click="OpenTaskbarSettings_Click" />
+                                </ui:SettingsCard>
+                                <ui:SettingsCard Header="显示"
+                                                 Description="改分辨率和缩放后，覆盖层需要重新对齐">
+                                    <Button Content="打开" Click="OpenDisplaySettings_Click" />
                                 </ui:SettingsCard>
                             </ui:SettingsExpander.Items>
                         </ui:SettingsExpander>
@@ -446,7 +473,7 @@
                             <ui:ToggleSwitch x:Name="ShowSeparatorsSwitch" Toggled="ShowSeparatorsSwitch_Toggled" />
                         </ui:SettingsCard>
                         <!-- 已用走势 + 曲线颜色：曲线颜色只有开了走势才有意义，索性折进同一个分组
-                             （用户 2026-11-12 反馈「这个是否再折叠」）。默认收起，展开才看到色板。 -->
+                             （2026-11-12 反馈「这个是否再折叠」）。默认收起，展开才看到色板。 -->
                         <ui:SettingsExpander Header="已用走势"
                                              IsExpanded="False"
                                              Description="在每个采样项目背后画出最近 20 个采样点的已用率曲线：最旧在左、最新在右，随采样自动向左滚动。时长＝20 × 采样间隔（1 秒间隔时为 20 秒）。展开可改曲线颜色。"
@@ -516,7 +543,7 @@
                         </StackPanel>
 
                         <!-- 网络流量统计：两个常用开关放在表头（随时可见），三个「进阶」选项折进
-                             Items 里、默认收起 —— 用户 2026-11-12 反馈：这几张卡一字排开太占纵向空间，
+                             Items 里、默认收起 —— 2026-11-12 反馈：这几张卡一字排开太占纵向空间，
                              而且固定 GB / 历史保留 / 往月显示都不是天天调的东西，收起来更清爽。
                              FixedGbCard 仍会被 RefreshNetUsageUnitAvailability 置灰（本月+今日都关时）。 -->
                         <ui:SettingsExpander x:Name="NetUsageCard" Header="网络流量统计"
@@ -673,6 +700,18 @@
                             <ui:ToggleSwitch x:Name="MergeSwitch" Toggled="MergeSwitch_Toggled" />
                         </ui:SettingsCard>
 
+                        <ui:SettingsCard Header="采样间隔"
+                                         Margin="0,0,0,4">
+                            <ui:SettingsCard.HeaderIcon>
+                                <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.Timer_20_Regular}" />
+                            </ui:SettingsCard.HeaderIcon>
+                            <ComboBox x:Name="IntervalCombo" MinWidth="140" SelectionChanged="IntervalCombo_SelectionChanged">
+                                <ComboBoxItem Content="0.5 秒" />
+                                <ComboBoxItem Content="1 秒（默认）" />
+                                <ComboBoxItem Content="2 秒" />
+                            </ComboBox>
+                        </ui:SettingsCard>
+
                         <ui:SettingsCard Header="CPU" Margin="0,0,0,4">
                             <ui:SettingsCard.HeaderIcon>
                                 <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.DeveloperBoard_20_Regular}" />
@@ -696,7 +735,8 @@
                                 <!-- 显示方式: what the headline (overlay slot + detail chart) shows.
                                      特定磁盘 enables the disk picker below it (same pattern as
                                      任务栏位置开关 → 任务栏位置). -->
-                                <ui:SettingsCard Header="显示方式">
+                                <ui:SettingsCard Header="显示方式"
+                                                  Description="任务栏与悬浮窗上的磁盘数字取哪一个；详情窗的曲线另由「汇总 / 单盘」控制">
                                     <ComboBox x:Name="DiskDisplayCombo" MinWidth="140" SelectionChanged="DiskDisplayCombo_SelectionChanged">
                                         <ComboBoxItem Content="所有磁盘平均（默认）" />
                                         <ComboBoxItem Content="最高利用率" />
@@ -717,7 +757,8 @@
                             <ui:SettingsExpander.Items>
                                 <!-- Same 显示方式 pair as 磁盘's, but the GPU default is 最高利用率
                                      (Task Manager's sidebar rule). -->
-                                <ui:SettingsCard Header="显示方式">
+                                <ui:SettingsCard Header="显示方式"
+                                                  Description="任务栏与悬浮窗上的 GPU 数字取哪一个；详情窗的曲线另由「汇总 / 单盘」控制">
                                     <ComboBox x:Name="GpuDisplayCombo" MinWidth="140" SelectionChanged="GpuDisplayCombo_SelectionChanged">
                                         <ComboBoxItem Content="所有 GPU 平均" />
                                         <ComboBoxItem Content="最高利用率（默认）" />
@@ -783,8 +824,8 @@
                                      Δbytes/interval，只补「经代理的那部分」速率；前提是内核开了
                                      external-controller（默认 127.0.0.1:9090）。原文只写「同步实时网速」，
                                      用户填了地址连不上时不知道要开这个开关。 -->
-                                <ui:SettingsCard Header="Clash / Mihomo"
-                                                 Description="按进程汇总「经代理」的流量，补进进程列表。需内核已开启 external-controller（地址留空 = 127.0.0.1:9090）。">
+                                <ui:SettingsCard Header="Clash 系客户端集成"
+                                                 Description="按进程汇总「经代理」的流量，补进进程列表。适用于 Clash / Mihomo 系内核（Clash Verge、FlClash、Clash Party、Sparkle 等）。需内核已开启「外部控制 / external-controller」（默认 9090；注意不是系统代理端口 7890）。地址留空会自动探测。">
                                     <StackPanel>
                                         <ui:ToggleSwitch x:Name="ClashSwitch" OnContent="启用" OffContent="关闭"
                                                          Toggled="ClashSwitch_Toggled" />
@@ -807,11 +848,40 @@
                                             <TextBlock x:Name="ClashTestResult" VerticalAlignment="Center"
                                                        Margin="10,0,0,0" FontSize="12" MaxWidth="240"
                                                        TextWrapping="Wrap" />
+                                            <!-- 2026-12-01（实测反馈）：
+                                                 只有存在详细说明时才出现，点一下也能展开。 -->
+                                            <Button x:Name="ClashTestInfoButton" Visibility="Collapsed"
+                                                    Margin="4,0,0,0" Padding="4,0" MinWidth="0"
+                                                    Background="Transparent" BorderThickness="0"
+                                                    Click="ClashTestInfoButton_Click"
+                                                    ToolTip="查看详细说明">
+                                                <TextBlock Text="&#xE946;" FontFamily="Segoe MDL2 Assets" FontSize="12" />
+                                            </Button>
                                         </StackPanel>
                                     </StackPanel>
                                 </ui:SettingsCard>
                             </ui:SettingsExpander.Items>
                         </ui:SettingsExpander>
+
+                        <!-- 日志文件（2026-11-29）：独立卡片，**不放进网络组** —— 组一折叠就看不见了。
+                             点开的是 logs 文件夹（主 / 任务栏 / 网络 / 诊断 四份，按日期分文件）。 -->
+                        <ui:SettingsCard Header="日志文件"
+                                         Description="打开 logs 文件夹，按日期分文件。四份各自记：主（启动 / 退出 / 设置 / 警告错误）、任务栏（位置与宽度变化）、网络（WiFi 查询与公网探测）、诊断（卡死取证栈）。">
+                            <ui:SettingsCard.HeaderIcon>
+                                <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.Folder_20_Regular}" />
+                            </ui:SettingsCard.HeaderIcon>
+                            <Button Content="打开文件夹" Click="OpenLogsButton_Click" />
+                        </ui:SettingsCard>
+
+                        <ui:SettingsCard Header="导出诊断包"
+                                         Description="把日志、设置和系统信息打成一个压缩包，放到桌面。">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="ExportResultText" FontSize="12"
+                                           VerticalAlignment="Center" Margin="0,0,10,0"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                <Button x:Name="ExportDiagButton" Content="导出" Click="ExportDiagButton_Click" />
+                            </StackPanel>
+                        </ui:SettingsCard>
 
                     </StackPanel>
                 </local:TouchDragScrollViewer>
@@ -1016,8 +1086,11 @@
                                         <Path Width="16" Height="16" Stretch="Uniform"
                                               Fill="{DynamicResource TextFillColorPrimaryBrush}"
                                               Data="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
-                                        <TextBlock Text="GitHub" Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="本项目" Margin="8,0,0,0" VerticalAlignment="Center" />
                                     </StackPanel>
+                                </Button>
+                                <Button Margin="12,0,0,0" Click="UpstreamCard_Click">
+                                    <TextBlock Text="上游原版" VerticalAlignment="Center" />
                                 </Button>
                                 <Button Margin="12,0,0,0" Click="AcknowledgementsCard_Click">
                                     <StackPanel Orientation="Horizontal">
@@ -1027,7 +1100,7 @@
                                 </Button>
                             </StackPanel>
 
-                            <TextBlock Text="Copyright © 2026 双霖（ExampleSSID）" FontSize="12"
+                            <TextBlock Text="Copyright © 2026 双霖 (LineSoft)." FontSize="12"
                                        HorizontalAlignment="Center" Margin="0,28,0,0"
                                        Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
 
@@ -1046,7 +1119,7 @@
                                        Foreground="{DynamicResource TextFillColorTertiaryBrush}">
                                 <Run Text="个人修改版 · 非官方发布" />
                                 <LineBreak />
-                                <Run Text="修改：yimeng007　上游：github.com/linesoft2/TaskMonitor" />
+                                <Run Text="修改部分 © 2026 yimeng007　上游：github.com/linesoft2/TaskMonitor" />
                             </TextBlock>
                         </StackPanel>
                         </Grid>

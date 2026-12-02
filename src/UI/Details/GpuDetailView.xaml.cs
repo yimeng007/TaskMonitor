@@ -52,7 +52,10 @@ namespace task_monitor
 
             ProcessListTip.Attach(GpuProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(GpuProcessList);
-        }
+        
+            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            FollowTip.Enable(this);
+}
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
@@ -108,11 +111,16 @@ namespace task_monitor
         // ---------- Theming: tooltip surfaces + paint the chart with the iNKORE accent ----------
         public void ApplyTheme(bool dark)
         {
-            HistoryTipBorder.Background = dark
-                ? new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20))
-                : new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3));
+            TipChrome.ApplyBackground(HistoryTipBorder, dark);
 
             ApplyChartTheme();
+
+            // 深色主题下横条百分比恒为白（2026-11-24）：把主题状态告诉每个适配器
+            if (GpuTabs.ItemsSource is System.Collections.IEnumerable items2)
+            {
+                foreach (var it in items2)
+                    if (it is GpuInfo gi) gi.SetDark(dark);
+            }
         }
 
         private void ApplyChartTheme()

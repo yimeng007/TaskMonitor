@@ -54,21 +54,40 @@ namespace task_monitor
     /// </summary>
     internal sealed class ClashSampler
     {
-        // The conventional Clash/Mihomo external-controller address (Clash for Windows,
-        // Clash Verge and the dashboards all default to it; sparkle itself uses a named
-        // pipe instead). SystemSampler substitutes this when the user hasn't set an
-        // address, so a stock core works out of the box.
+        // Clash for Windows / Clash Verge / 各家面板的默认控制端口；用户没填地址时用它。
         public const string DefaultAddress = "127.0.0.1:9090";
 
-        private const int HttpTimeoutMs = 2500;
+        // 超时跟着采样节奏走：固定 2.5 秒时，用户选 0.5 秒间隔 → 一次卡住要丢 5 拍。
+        // 取 "两拍" 的长度并夹在 800~2500ms：0.5s→1000、1s→2000、2s→2500。
+        /// <summary>设置页「测试连接」用固定超时（不跟采样节奏）。</summary>
+        // 超时的上下限（轮询按间隔缩放，测试连接固定用上限）
+        private const int MinHttpTimeoutMs = 800;
+        private const int MaxHttpTimeoutMs = 2500;
+        private const int DefaultHttpTimeoutMs = MaxHttpTimeoutMs;
+
+        private int HttpTimeoutMs => Math.Max(MinHttpTimeoutMs, Math.Min(MaxHttpTimeoutMs, _pollMs * 2));
 
         // 关闭时打断在飞的请求：/connections 的超时是 2.5 秒，而退出只等 1 秒，
         // 不打断就会「ClashSampler 停止等待超时」、进程多留 1 秒（2026-11-16 VM 实测）。
         private volatile System.Net.HttpWebRequest _reqInFlight;
-        // A path whose rate fell to 0 stays published (at 0) for this long after its last
-        // nonzero poll — a short grace window in the spirit of ProcessNetSampler's
-        // RecentSeconds, so a momentarily-idle process doesn't flicker out of the list.
-        private const double GraceSeconds = 3.0;
+        // 速率归零后行仍保留的时长。定 60 秒是为了和 SRUM 行"进程活着就一直在"对齐 ——
+        // 否则 Clash 行会闪进闪出（3s/8s 都试过，太短）。
+        private const double GraceSeconds = 60.0;
+
+        // 周期跟随全局采样间隔：原来写死 500ms，与界面刷新脱钩 ——
+        // 全局 2 秒时白拉 4 倍请求，且速率窗口（半秒）与其它行（2 秒）口径不一致。
+        private volatile int _pollMs = 1000;
+        private const int MinPollMs = 250;
+        private const int MaxPollMs = 2000;
+
+        /// <summary>由 SystemSampler 每拍同步一次：代理流量的采样节奏跟界面一致。</summary>
+        public void SetPollInterval(int ms)
+        {
+            int clamped = Math.Max(MinPollMs, Math.Min(MaxPollMs, ms));
+            if (clamped == _pollMs) return;
+            _pollMs = clamped;
+            _pollWake.Set();      // 立刻按新节奏排下一拍
+        }
         // A failing endpoint keeps the last publication for this many consecutive cycles
         // (NetInfoSampler's "stale for one cycle" pattern), then decays to empty — a dead
         // core must not pin stale rates into the list forever.
@@ -92,7 +111,9 @@ namespace task_monitor
         private readonly Dictionary<string, (long Up, long Down)> _prevConn =
             new Dictionary<string, (long, long)>();     // connection id → last cumulative bytes
         private long _lastOkTicks;                      // Stopwatch timestamp of the previous successful poll (0 = none)
-        private int _failCount;                         // consecutive failed polls at the current endpoint
+        private int _failCount;
+        private long _lastFailLogTicks;
+        private long _lastSumLogTicks;                         // consecutive failed polls at the current endpoint
         private sealed class PathState
         {
             public string Name;                         // best metadata.process seen so far
@@ -143,12 +164,21 @@ namespace task_monitor
                     catch { /* never die — a bad cycle keeps the previous publication */ }
 
                     long elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000 / Stopwatch.Frequency;
-                    int delay = (int)(1000 - elapsedMs);
-                    _pollWake.WaitOne(delay < 250 ? 250 : delay);
+                    // 2026-12-02：连续失败要退避 —— 关掉代理后 9090 不在了，原来每 500ms 还在猛试
+                    //（实测一个多小时里失败 900 多次，日志刷个不停）。失败 20 次后改成 30 秒试一次。
+                    int interval = _failCount >= 20 ? 30_000 : _pollMs;
+                    int delay = (int)(interval - elapsedMs);
+                    _pollWake.WaitOne(delay < 120 ? 120 : delay);
                 }
             }
             finally { Logger.Debug("ClashSampler poll 线程已退出"); }
         }
+
+        /// <summary>字节/秒 → 可读文本（仅用于日志的 TOP3）。</summary>
+        private static string NetRateText(double bps)
+            => bps >= 1048576 ? (bps / 1048576.0).ToString("0.0") + " MB/s"
+             : bps >= 1024 ? (bps / 1024.0).ToString("0.0") + " KB/s"
+             : bps.ToString("0") + " B/s";
 
         private void PollOnce()
         {
@@ -170,6 +200,10 @@ namespace task_monitor
             string key = address + "\n" + secret;
             if (key != _endpointKey)
             {
+                // 2026-12-02：端点变化记一条，日志里就能对上"什么时候换成哪个地址"。
+                Logger.Info(string.IsNullOrEmpty(_endpointKey)
+                    ? "Clash 集成：开始读取 " + address
+                    : "Clash 集成：端点切换 → " + address);
                 // Endpoint changed — reset every baseline so the next publication can't
                 // mix counters from two different cores.
                 _endpointKey = key;
@@ -185,6 +219,20 @@ namespace task_monitor
             catch { payload = null; }
             if (payload == null)
             {
+                // 首次失败记一条，之后每 10 分钟才记计数（挂一晚只有十来条，不是上百条）。
+                long nowFail = Stopwatch.GetTimestamp();
+                bool firstFail = _lastFailLogTicks == 0;
+                if (firstFail
+                    || (nowFail - _lastFailLogTicks) / (double)Stopwatch.Frequency >= 600)
+                {
+                    _lastFailLogTicks = nowFail;
+                    if (firstFail)
+                        Logger.Warn("Clash 集成：读取 /connections 失败（地址 " + address
+                                  + "）—— 先按采样间隔重试，连续失败 20 次后改为 30 秒一次");
+                    else
+                        Logger.Warn("Clash 集成：仍连不上（已连续失败 " + (_failCount + 1)
+                                  + " 次，地址 " + address + "）—— 后续每 10 分钟提示一次");
+                }
                 if (++_failCount >= MaxStaleFailures)
                 {
                     _latest = Empty;
@@ -194,7 +242,13 @@ namespace task_monitor
                 }
                 return;
             }
-            _failCount = 0;
+            if (_failCount > 0)
+            {
+                Logger.Info("Clash 集成：恢复读取（此前连续失败 " + _failCount + " 次）");
+                _failCount = 0;
+                _lastFailLogTicks = 0;     // 复位：下次再断仍会立刻提示第一条
+            }
+            else _failCount = 0;
 
             long now = Stopwatch.GetTimestamp();
             double dt = _lastOkTicks != 0 ? (now - _lastOkTicks) / (double)Stopwatch.Frequency : 0.0;
@@ -231,12 +285,46 @@ namespace task_monitor
                         round[path] = (up, down, c.Metadata.Process);
                 }
             }
+            // 每 30 秒记一次汇总：有几条连接、归并出几个进程、有没有带 processPath
+            long nowSum = Stopwatch.GetTimestamp();
+            if (_lastSumLogTicks == 0
+                || (nowSum - _lastSumLogTicks) / (double)Stopwatch.Frequency >= 30)
+            {
+                _lastSumLogTicks = nowSum;
+                int withPath = 0;
+                if (payload.Connections != null)
+                    foreach (var c in payload.Connections)
+                        if (c?.Metadata != null && !string.IsNullOrEmpty(c.Metadata.ProcessPath)) withPath++;
+                // 2026-12-02：把前 3 名连同速率一起打出来 —— 只看"归并出 N 个"
+                // 无法判断到底归并到了谁（实测出现过"归并出 1 个"但列表里看不见的情况）。
+                string top3 = "";
+                foreach (var kv in System.Linq.Enumerable.Take(
+                             System.Linq.Enumerable.OrderByDescending(round, kv => kv.Value.Up + kv.Value.Down), 3))
+                {
+                    string nm = string.IsNullOrEmpty(kv.Value.Name)
+                        ? System.IO.Path.GetFileName(kv.Key) : kv.Value.Name;
+                    top3 += $" {nm}={NetRateText(kv.Value.Up + kv.Value.Down)}";
+                }
+                if (top3.Length == 0) top3 = " （本轮无增量）";
+                Logger.Info($"Clash 集成：连接 {cur.Count} 条（带进程路径 {withPath} 条），"
+                          + $"本轮归并出 {round.Count} 个进程；TOP3:{top3}");
+            }
+
             _prevConn.Clear();
             foreach (var kv in cur) _prevConn[kv.Key] = kv.Value;
 
             // Fold this round into the persistent path table: unseen paths decay to 0 and
             // ride the grace window; nonzero ones refresh their activity stamp.
-            foreach (var kv in _paths) { kv.Value.UpBps = 0; kv.Value.DownBps = 0; }
+            // 2026-12-02（实测：播放时上来、缓存完成就消失、补缓存又上来，反复）：
+            // 原来无增量的那一拍直接把速率清零 —— 行还在，但速率 0 → 被 TopN 挤出榜单，
+            // 观感就是"行一闪一闪"。改成指数衰减：每拍 ×0.7，停流量后约 5 秒平滑降到底。
+            foreach (var kv in _paths)
+            {
+                kv.Value.UpBps *= 0.7;
+                kv.Value.DownBps *= 0.7;
+                if (kv.Value.UpBps < 1) kv.Value.UpBps = 0;
+                if (kv.Value.DownBps < 1) kv.Value.DownBps = 0;
+            }
             foreach (var kv in round)
             {
                 if (!_paths.TryGetValue(kv.Key, out var st))
@@ -271,7 +359,7 @@ namespace task_monitor
         // Builds a GET request to {address}{path} (the address may carry an http(s)://
         // prefix or not). Never via the system proxy — the whole point is talking to the
         // local core, and a clash user very likely HAS a system proxy set.
-        private static HttpWebRequest BuildRequest(string address, string path, string secret)
+        private static HttpWebRequest BuildRequest(string address, string path, string secret, int timeoutMs)
         {
             string url = address.Trim();
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
@@ -280,8 +368,8 @@ namespace task_monitor
             url = url.TrimEnd('/') + path;
 
             var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Timeout = HttpTimeoutMs;
-            req.ReadWriteTimeout = HttpTimeoutMs;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
             req.UserAgent = "task_monitor";
             req.Proxy = null;
             if (!string.IsNullOrEmpty(secret))
@@ -294,7 +382,7 @@ namespace task_monitor
         // wedged core.
         private ConnectionsPayload Fetch(string address, string secret)
         {
-            var req = BuildRequest(address, "/connections", secret);
+            var req = BuildRequest(address, "/connections", secret, HttpTimeoutMs);
             _reqInFlight = req;
             try
             {
@@ -308,46 +396,116 @@ namespace task_monitor
             finally { _reqInFlight = null; }
         }
 
-        /// <summary>
-        /// One-shot probe for the settings page's 测试连接 button: GET {address}/version
-        /// (an empty address probes <see cref="DefaultAddress"/> — the same value the
-        /// poller would use, so the test matches what the user gets). Synchronous; the
-        /// caller runs it off the UI thread. Returns a display-ready (Ok, Detail) pair —
-        /// the core's version string on success, a 中文 reason on failure. Never throws.
-        /// </summary>
-        public static (bool Ok, string Detail) TestConnection(string address, string secret)
+        /// <summary>设置页「测试连接」用：GET {address}/version，同步、不抛异常，
+        /// 返回可直接显示的中文结论。</summary>
+        // 留空时按这个顺序探测：9090 = Clash/Mihomo 默认，9097 = Clash Verge Rev，其余为常见备选。
+        private static readonly string[] ProbePorts = { "9090", "9097", "9091", "9099", "6170" };
+
+        /// <summary>address 留空则依次试 ProbePorts，命中返回该地址供界面回填。</summary>
+        public static (bool Ok, string Detail, string Found) TestConnection(string address, string secret)
+        {
+            if (!string.IsNullOrWhiteSpace(address))
+            {
+                var one = TestOne(address, secret, DefaultHttpTimeoutMs);
+                return (one.Ok, one.Detail, null);
+            }
+
+            string lastDetail = "未连接" + Environment.NewLine
+                              + "客户端未开启「外部控制 / external-controller」（默认 9090）";
+            foreach (string port in ProbePorts)
+            {
+                string candidate = "127.0.0.1:" + port;
+                var r = TestOne(candidate, secret, DefaultHttpTimeoutMs);
+                if (r.Ok) return (true, r.Detail, candidate);
+                if (r.Detail != null && r.Detail.IndexOf("无法建立", StringComparison.Ordinal) < 0)
+                    lastDetail = r.Detail;   // 认证失败等更具体的原因优先
+            }
+            // Verge 可能关掉 TCP 控制器、只留命名管道（external-controller: ''）→ 端口探测必失败。
+            string pipe = DetectClashPipe();
+            if (pipe != null)
+                  return (false, "未连接" + Environment.NewLine
+                               + "客户端只开了命名管道（" + ShortenPipeName(pipe) + "）—— "
+                               + "这与「系统代理」开关无关；请到客户端「设置 → 内核 → 外部控制」开启，端口 9090", null);
+
+            return (false, lastDetail, null);
+        }
+
+        /// <summary>管道名清洗：verge-mihomo-production-&lt;64 位 GUID&gt; → verge-mihomo
+        /// （整串贴出来会把界面撑爆）。</summary>
+        private static string ShortenPipeName(string pipe)
+        {
+            if (string.IsNullOrEmpty(pipe)) return pipe;
+            string s = System.Text.RegularExpressions.Regex.Replace(pipe, @"-[0-9a-fA-F]{16,}$", "");
+            s = s.Replace("-production", "").Replace("-service", "");
+            return s;
+        }
+
+
+        /// <summary>找出本机存在的内核控制管道（无则 null）。
+        /// 注意排除名为 *service 的管道 —— 那是客户端常驻服务的 IPC，代理全关时也在。</summary>
+        private static string DetectClashPipe()
+        {
+            string[] hints = { "verge-mihomo", "mihomo", "clash-meta", "clash-verge" };
+            try
+            {
+                // 管道命名空间是 \.\pipe\ —— 用 char 拼装，避开多层转义互相干扰
+                char bs = (char)92;
+                string pipeRoot = new string(bs, 2) + "." + bs + "pipe" + bs;
+                foreach (string path in System.IO.Directory.GetFiles(pipeRoot))
+                {
+                    string name = System.IO.Path.GetFileName(path);
+                    if (name.IndexOf("service", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;   // 服务自身的 IPC 管道，不是内核控制通道
+                    foreach (string hint in hints)
+                        if (name.IndexOf(hint, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return name;
+                }
+            }
+            catch { /* 枚举管道失败：只当没检测到，不影响主流程 */ }
+            return null;
+        }
+
+        private static (bool Ok, string Detail) TestOne(string address, string secret, int timeoutMs)
         {
             if (string.IsNullOrWhiteSpace(address)) address = DefaultAddress;
             try
             {
-                using (var resp = BuildRequest(address, "/version", secret).GetResponse())
+                using (var resp = BuildRequest(address, "/version", secret, timeoutMs).GetResponse())
                 using (var stream = resp.GetResponseStream())
                 {
                     var v = (VersionPayload)new DataContractJsonSerializer(typeof(VersionPayload))
                         .ReadObject(stream);
                     return (true, string.IsNullOrEmpty(v?.Version)
-                        ? "连接正常" : $"连接正常（{v.Version}）");
+                        ? "已连接" : $"已连接（{v.Version}）");
                 }
             }
             catch (WebException we)
             {
                 if (we.Response is HttpWebResponse r &&
                     (r.StatusCode == HttpStatusCode.Unauthorized || r.StatusCode == HttpStatusCode.Forbidden))
-                    return (false, "认证失败，检查 API 密钥。");
+                    return (false, "未连接" + Environment.NewLine + "认证失败，请检查 API 密钥");
                 switch (we.Status)
                 {
                     case WebExceptionStatus.Timeout:
-                        return (false, "连接超时");
+                        return (false, "未连接" + Environment.NewLine + "连接超时（客户端可能在启动中）");
                     case WebExceptionStatus.ConnectFailure:
                     case WebExceptionStatus.NameResolutionFailure:
-                        return (false, "无法建立连接");
+                        // 2026-12-01：原文案只说"无法建立连接"，用户不知道下一步该干嘛。
+                        return (false, "未连接" + Environment.NewLine
+                                     + "客户端未开启「外部控制 / external-controller」（默认 9090）");
                     default:
                         return (false, "连接失败：" + we.Message);
                 }
             }
             catch (Exception ex)
             {
-                return (false, "响应无法解析：" + ex.Message);
+                // 2026-12-01：填成系统代理端口（7890 / 7891）时，返回的不是 JSON 而是代理错误页
+                // 或空响应 —— 直接点明"这是流量端口、不是控制端口"，比报解析失败有用。
+                if (address.EndsWith(":7890", StringComparison.Ordinal)
+                    || address.EndsWith(":7891", StringComparison.Ordinal))
+                    return (false, "未连接" + Environment.NewLine
+                                 + "这是系统代理端口（7890/7891），请改填控制端口 9090");
+                return (false, "未连接" + Environment.NewLine + "响应无法解析：" + ex.Message);
             }
         }
 

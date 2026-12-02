@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 
@@ -99,11 +100,34 @@ namespace task_monitor
             return 3; // last segment (rounding)
         }
 
+        // <summary> 横条里的百分比文字（2026-11-24）。放哪儿由填充比例决定，见 OnRender： 已用 < 一半 → 文字在**空白区**，紧贴填充右边缘（"外面"） 已用 ≥ 一半 → 文字在**填充区内**，紧贴填充右边缘（"里面"） 由控件自己画，外部不必再叠 TextBlock，也不依赖宽度估算。 </summary>
+        public static readonly DependencyProperty LabelProperty =
+            DependencyProperty.Register(nameof(Label), typeof(string), typeof(MemoryCompositionBar),
+                new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public string Label { get => (string)GetValue(LabelProperty); set => SetValue(LabelProperty, value); }
+
+        /// <summary>文字压在填充上用的颜色（深色主题恒白）。</summary>
+        public Brush LabelOnFillBrush { get; set; } = Brushes.White;
+
+        /// <summary>文字压在空白轨道上用的颜色（跟随主题前景）。</summary>
+        public Brush LabelOnTrackBrush { get; set; } = new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A));
+
         protected override void OnRender(DrawingContext dc)
         {
             double w = ActualWidth;
             double h = ActualHeight;
             if (w <= 0 || h <= 0) return;
+
+            // 主题变了就重上色（2026-11-24）：模板里的控件 Loaded 时机不确定，
+            // 只在加载时判一次会出现"切了主题条还是旧配色"。
+            bool darkNow2 = ThemeProbe.IsDark();
+            if (darkNow2 != _lastDark)
+            {
+                _lastDark = darkNow2;
+                ApplyThemeColors(darkNow2);
+                return;      // ApplyThemeColors 里会 InvalidateVisual，下一帧用新配色重画
+            }
 
             double r = Math.Min(CornerRadius, Math.Min(w, h) / 2.0);
             dc.PushClip(new RectangleGeometry(new Rect(0, 0, w, h), r, r));
@@ -139,12 +163,89 @@ namespace task_monitor
             double rr = Math.Min(CornerRadius, Math.Min(w, h) / 2.0);
             dc.DrawRoundedRectangle(null, framePen,
                 new Rect(inset, inset, w - inset * 2, h - inset * 2), rr, rr);
+
+            // 百分比：贴着"填充右边界"放，落在更宽的那一侧（2026-11-24）
+            string label = Label;
+            if (string.IsNullOrEmpty(label) || total <= 0) return;
+
+            double fillW = values[0] / total * w;
+            bool inside = fillW >= w / 2.0;
+            double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+
+            // 固定 10px（2026-11-25 回滚）：自适应那版会把字号一路缩到 7，看着太小。
+            // 行高比条高大一点没关系 —— 允许上下溢出 1~2px，视觉上是正常大小。
+            var ft = new FormattedText(label, CultureInfo.CurrentUICulture,
+                FlowDirection.LeftToRight, new Typeface("Segoe UI"), 10,
+                Brushes.Black, dpi);
+
+            bool darkNow = ThemeProbe.IsDark();
+            var fill = InUseColor;
+            double fillLum = (0.299 * fill.R + 0.587 * fill.G + 0.114 * fill.B) / 255.0;
+            Brush labelBrush = inside
+                ? (fillLum > 0.55 ? (Brush)new SolidColorBrush(Color.FromRgb(0x06, 0x2B, 0x45)) : Brushes.White)
+                : (darkNow ? Brushes.White : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A)));
+            if (labelBrush.CanFreeze) labelBrush.Freeze();
+            ft.SetForegroundBrush(labelBrush);
+
+            // 条太窄（容器还没布局完 / 窗口极窄）不画字
+            if (w < ft.Width + 8) return;
+
+            double tx = inside
+                ? Math.Max(3, fillW - ft.Width - 4)
+                : Math.Min(w - ft.Width - 3, fillW + 3);
+            double ty = (h - ft.Height) / 2.0;   // 可为负：宁可溢出 1px，也不要裁字
+            dc.DrawText(ft, new Point(tx, ty));
         }
 
         private static T Freeze<T>(T brush) where T : Freezable
         {
             if (brush.CanFreeze) brush.Freeze();
             return brush;
+        }
+
+        // <summary> 按主题设置配色（2026-11-24）：深色主题下原来的 #08000000 轨道几乎看不见， 这里统一给两套值 —— 浅色用深色半透明，深色用白色半透明。 各详情页在 ApplyTheme 里调用即可。 </summary>
+        private bool _themeColorsApplied;
+        private bool _lastDark;
+
+        public MemoryCompositionBar()
+        {
+            Loaded += OnLoadedThemeColors;
+        }
+
+        // <summary> 加载时自动按当前主题上色（2026-11-24）。 这三个控件都放在 DataTemplate 里，外面拿不到引用，只能自己判断； 主题切换时详情窗会重建视图，所以只需在 Loaded 时做一次。 </summary>
+        private void OnLoadedThemeColors(object sender, RoutedEventArgs e)
+        {
+            if (_themeColorsApplied) return;
+            _themeColorsApplied = true;
+            ApplyThemeColors(ThemeProbe.IsDark());
+        }
+
+
+        public void ApplyThemeColors(bool dark)
+        {
+            LabelOnFillBrush = Brushes.White;
+            LabelOnTrackBrush = dark
+                ? Brushes.White
+                : new SolidColorBrush(Color.FromRgb(0x1A, 0x1A, 0x1A));
+
+            if (dark)
+            {
+                InUseColor = Color.FromArgb(0xFF, 0x4C, 0xC2, 0xFF);
+                // 已修改用暖橙：原来给的是浅蓝，和「使用中」几乎同色（2026-12-03 指出看不出）
+                ModifiedColor = Color.FromArgb(0xFF, 0xF7, 0xB5, 0x00);
+                StandbyColor = Color.FromArgb(0x55, 0x4C, 0xC2, 0xFF);
+                TrackColor = Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF);
+                FrameColor = Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF);
+            }
+            else
+            {
+                InUseColor = Color.FromArgb(0xFF, 0x0F, 0x6C, 0xBD);
+                // 浅色下用深琥珀（原来 #3A96DD 与使用中同为蓝，分不出来）
+                ModifiedColor = Color.FromArgb(0xFF, 0xC7, 0x77, 0x00);
+                StandbyColor = Color.FromArgb(0x1A, 0x0F, 0x6C, 0xBD);
+                TrackColor = Color.FromArgb(0x14, 0x00, 0x00, 0x00);
+                FrameColor = Color.FromArgb(0x22, 0x00, 0x00, 0x00);
+            }
         }
     }
 }

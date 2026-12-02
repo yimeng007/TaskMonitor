@@ -72,13 +72,18 @@ namespace task_monitor
         // WLAN_ASSOCIATION_ATTRIBUTES @0x208:
         //   DOT11_SSID { ULONG length @0x208, UCHAR bytes[32] @0x20C },
         //   DOT11_BSS_TYPE @0x22C, DOT11_MAC_ADDRESS[6] @0x230 (padded to 0x238),
-        //   DOT11_PHY_TYPE @0x238, ULONG phyIndex @0x23C, ULONG signalQuality @0x240,
-        //   ULONG rxRate @0x244 (kbps), ULONG txRate @0x248 (kbps).
+        //   DOT11_PHY_TYPE @0x238, ULONG phyIndex @0x23C,
+        //   ULONG signalQuality @0x240, ULONG rxRate @0x244 (kbps), ULONG txRate @0x248 (kbps),
+        //   之后是 WLAN_SECURITY_ATTRIBUTES（@0x24C 起 16 字节）。
+        //   2026-12-01 实测（手机热点 35cm，Windows 报 93% / 1201Mbps）：
+        //     0x240=93、0x244=1201000、0x248=1201000 → 确认结构里**没有** WLAN_RATE_SET。
+        //   历史教训：b6v38 误以为漏了 256 字节速率表、把偏移 +0x100，反而读错（显示 2147Gbps/25%）。
         private const int Off_IsState = 0x00;
         private const int Off_SsidLength = 0x208;
         private const int Off_Ssid = 0x20C;
         private const int Off_Bssid = 0x230;
         private const int Off_PhyType = 0x238;
+        private const int Off_SignalQuality = 0x240;
         private const int Off_RxRateKbps = 0x244;
         private const int Off_TxRateKbps = 0x248;
         private const int WlanInterfaceStateConnected = 1;
@@ -111,6 +116,7 @@ namespace task_monitor
             public int PhyType;             // DOT11_PHY_TYPE: 7=n, 8=ac, 10=ax, 11=be
             public uint RxRateKbps;
             public uint TxRateKbps;
+            public int SignalQuality;       // 0–100（wlanSignalQuality）
             public uint CenterFreqKhz;      // BSS center frequency → the band; 0 = unknown
             public int ChannelWidthMHz;     // 20/40/80/160; 0 = unknown (see ParseChannelWidth)
             public bool EightyPlusEighty;   // 80+80 MHz discontiguous
@@ -124,6 +130,9 @@ namespace task_monitor
         /// GUID-aliasing mismatches). Every buffer handed back by the API is freed with
         /// <c>WlanFreeMemory</c> — never GC-pinned, never cached.
         /// </summary>
+        /// <summary>最近一次查询的 Win32 错误码（0 = 成功）。诊断 SSID 为空时先看它。</summary>
+        internal static uint LastErrorCode { get; private set; }
+
         internal static bool TryQueryConnection(IntPtr client, Guid interfaceGuid, out WlanConnectionInfo info)
         {
             info = null;
@@ -141,7 +150,7 @@ namespace task_monitor
                     if (guid == interfaceGuid) { match = pItem; break; }
                     if (count == 1) match = pItem;   // single-interface fallback (see summary)
                 }
-                if (match == IntPtr.Zero) return false;
+                if (match == IntPtr.Zero) { LastErrorCode = 1168; return false; }   // ERROR_NOT_FOUND
                 var ifGuid = (Guid)Marshal.PtrToStructure(match, typeof(Guid));
                 return QueryCurrentConnection(client, ifGuid, out info);
             }
@@ -156,6 +165,8 @@ namespace task_monitor
             var bssid = new byte[6];
             uint rc = WlanQueryInterface(client, ref ifGuid, OpcodeCurrentConnection, IntPtr.Zero,
                                          out _, out IntPtr pData, IntPtr.Zero);
+            // Windows 要求「位置服务」打开才允许读当前连接，否则这里返回 5（拒绝访问）。
+            LastErrorCode = rc;
             if (rc != ERROR_SUCCESS || pData == IntPtr.Zero) return false;
             try
             {
@@ -168,11 +179,16 @@ namespace task_monitor
                 Marshal.Copy(IntPtr.Add(pData, Off_Ssid), ssidBytes, 0, ssidLen);
                 Marshal.Copy(IntPtr.Add(pData, Off_Bssid), bssid, 0, 6);
 
+                // 2026-12-01：偏移已用 dump 定死（0x240/0x244/0x248），诊断代码移除。
+
+
                 info = new WlanConnectionInfo
                 {
                     Ssid = ssidLen > 0 ? Encoding.UTF8.GetString(ssidBytes) : null,
                     PhyType = Marshal.ReadInt32(pData, Off_PhyType),
                     RxRateKbps = (uint)Marshal.ReadInt32(pData, Off_RxRateKbps),
+
+                    SignalQuality = Marshal.ReadInt32(pData, Off_SignalQuality),
                     TxRateKbps = (uint)Marshal.ReadInt32(pData, Off_TxRateKbps),
                 };
             }

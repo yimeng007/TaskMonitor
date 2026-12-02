@@ -42,7 +42,7 @@ namespace task_monitor
             _taskbarVertical = taskbarVertical;
             StartOption.IsEnabled = snapToStartSupported;
 
-            // **恒定默认勾上**（2026-11-16 用户定）。
+            // **恒定默认勾上**（2026-11-16 定）。
             // 以前初值取「任务是否指向本程序」—— 同一个安装包在不同文件夹里跑，任务指向不同，
             // 勾选状态就会变，看起来像「有时开、有时关」。首次运行向导只在「没配置/删过配置」时出现，
             // 这种场景统一默认开：用户要关就自己取消，勾选状态从此刻起以他自己的操作为准。
@@ -71,7 +71,23 @@ namespace task_monitor
         {
             PrimaryButton.Content = UseFloatingMode ? "完成" : "下一步";
             PrimaryButton.IsEnabled = true;   // a disabled state can survive stepping back
-            TaskbarWarning.Visibility = UseFloatingMode ? Visibility.Collapsed : Visibility.Visible;
+            UpdateTaskbarWarning();
+        }
+
+        /// <summary>兼容性提示按需出现：没装第三方工具就完全隐藏，装了则点名并给建议。</summary>
+        private void UpdateTaskbarWarning()
+        {
+            string thirdParty = App.DetectThirdPartyTaskbar();
+            if (UseFloatingMode || thirdParty == null)
+            {
+                TaskbarWarning.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            TaskbarWarning.Message = "检测到 " + thirdParty
+                + " —— 它会重写任务栏布局，可能与本软件冲突导致窗口位置异常。"
+                + "建议改用「悬浮窗」模式；已装的可在「设置 → 通用」找到卸载入口。";
+            TaskbarWarning.Visibility = Visibility.Visible;
         }
 
         private void Primary_Click(object sender, RoutedEventArgs e)

@@ -74,7 +74,11 @@ namespace task_monitor
         // 刻意比 VirtualKeywords 窄：Hyper-V / WSL / Docker 不算代理。
         private static readonly string[] TunnelKeywords =
         {
-            "tap-", "tun", "wireguard", "openvpn", "vpn", "clash", "mihomo",
+            // 2026-12-01（实测反馈）：
+            // 关键词一律用**通用名**而不是某个客户端 —— clash / mihomo 覆盖
+            // Clash Verge / FlClash / Clash Party / Sparkle / Clash Mi 等（它们的 TUN 网卡
+            // 名里都带 Clash 或 Mihomo）；meta 覆盖旧版 Clash.Meta；wintun 覆盖 sing-box/xray 系。
+            "tap-", "tun", "wintun", "wireguard", "openvpn", "vpn", "clash", "mihomo", "meta",
             "sing-box", "singbox", "tailscale", "zerotier", "代理", "隧道",
         };
 
@@ -270,8 +274,10 @@ namespace task_monitor
             _selectedNic = nic;
             _hasPrev = false;
             _silentSeconds = 0;
-            _upHistory.Clear();
-            _downHistory.Clear();
+            // 2026-11-30（实测反馈）：不再清空历史 ——
+            // 换适配器只重新起算速率基线，曲线连续画下去。代价：跨适配器几秒数据相邻，
+            // 但比"整块消失又长出来"好。
+
         }
 
         /// <summary>

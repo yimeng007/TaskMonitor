@@ -96,9 +96,16 @@ namespace task_monitor
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
+      <!-- 顺序必须按 schema：Repetition → Enabled → UserId → Delay，否则 schtasks 拒绝 -->
+      <!-- 每 10 分钟重复：漏启动或崩溃后最多 10 分钟自愈；重复启动时带看门狗参数，
+           检测到已有实例就静默退出，不弹界面。 -->
+      <Repetition>
+        <Interval>PT10M</Interval>
+      </Repetition>
       <Enabled>true</Enabled>
       <UserId>{userSid}</UserId>
-      <!-- 不加 Delay：登录即启动，任务栏就绪由程序自己重试（IsPlausibleTaskbarRect） -->
+      <!-- 10 秒延迟：手动注销再登录时，登录触发有时在会话初始化完成前就触发而被静默跳过 -->
+      <Delay>PT10S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -119,6 +126,7 @@ namespace task_monitor
   <Actions Context=""Author"">
     <Exec>
       <Command>{SecurityElement.Escape(exe)}</Command>
+        <Arguments>--watchdog</Arguments>
     </Exec>
   </Actions>
 </Task>

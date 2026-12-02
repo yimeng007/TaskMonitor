@@ -75,6 +75,7 @@ namespace task_monitor
         private readonly Action<bool, string, string> _clashApiChanged; // (enabled, controller address or "" = default, API secret)
         private readonly Action<bool> _updateCheckChanged;  // 检查更新
         private readonly Action<int> _updateSourceChanged;  // 0=CNB 1=GitHub
+        private readonly Action<Action<string>> _checkUpdateNow;   // 手动「立即检查」
         // Reads SamplingController's latest snapshot — the About page's live
         // CPU waveform; the same single-source push model as the detail windows.
         private readonly Func<SystemSnapshot> _snapshotProvider;
@@ -113,29 +114,25 @@ namespace task_monitor
         /// <param name="anchorIndex">当前任务栏位置：下拉的选中索引
         /// （旧配置的回退逻辑见 App.AnchorIndexOf）。</param>
         /// <param name="placementChanged">每次用户改动都回报 (onLeft, anchor)；anchor 是下拉选中索引。</param>
-        /// <param name="autoStartOn">Whether the logon scheduled task currently exists.</param>
-        /// <param name="autoStartChanged">Reported with the requested on/off; on a schtasks
-        /// failure App calls <see cref="SyncAutoStart"/> to snap the toggle back.</param>
+        /// <param name="autoStartOn">登录计划任务当前是否存在。</param>
+        /// <param name="autoStartChanged">回报请求的开/关；schtasks 失败时 App 调
+        /// <see cref="SyncAutoStart"/> 把开关拨回实际状态。</param>
         /// <param name="themeIndex">0=跟随系统 (yaml null) 1=浅色 2=深色.</param>
         /// <param name="compactLayout">Current 紧凑模式 state (yaml null = the off default).</param>
-        /// <param name="compactLayoutChanged">Reported with the requested on/off — applied
-        /// live (the overlay re-lays out and resizes at once; both forms follow).</param>
+        /// <param name="compactLayoutChanged">立即生效（两种形态一起重排重定尺寸）。</param>
         /// <param name="showSeparators">Current 显示分割线 state (yaml null = the on default).</param>
-        /// <param name="showSeparatorsChanged">Reported with the requested on/off — redraws
-        /// both overlay forms without changing their layout.</param>
+        /// <param name="showSeparatorsChanged">立即重绘，不改布局。</param>
         /// <param name="itemOrder">Current slot order, shared by the taskbar and floating forms.</param>
         /// <param name="itemOrderChanged">Reported once after a drag is dropped or the order is reset.</param>
         /// <param name="floatingMode">Current 悬浮模式 state (yaml null = the off default).</param>
-        /// <param name="floatingChanged">Reported with the requested on/off — App rebuilds the
-        /// overlay window in its other form (taskbar child ⟷ desktop widget).</param>
+        /// <param name="floatingChanged">App 会在另一种形态下重建窗口（任务栏子窗 ⟷ 桌面悬浮窗）。</param>
         /// <param name="floatingTopmost">Current 置顶显示 state (yaml null = the on default);
         /// floating form only.</param>
         /// <param name="floatingTopmostChanged">Reported with the requested on/off — applied
         /// live (no rebuild).</param>
         /// <param name="floatingEdgeHide">Current 贴边隐藏 state (yaml null = the off
         /// default); floating form only.</param>
-        /// <param name="floatingEdgeHideChanged">Reported with the requested on/off — applied
-        /// live (the taskbar thread re-derives the dock from the home position).</param>
+        /// <param name="floatingEdgeHideChanged">立即生效（任务栏线程按原位重算停靠边）。</param>
         /// <param name="floatingFullscreenHide">Current 全屏时隐藏 state (yaml null = the on
         /// default); floating form only.</param>
         /// <param name="floatingFullscreenHideChanged">Reported with the requested on/off —
@@ -242,6 +239,7 @@ namespace task_monitor
             Action<bool, string, string> clashApiChanged,
             bool updateCheckOn, Action<bool> updateCheckChanged,
             int updateSourceIndex, Action<int> updateSourceChanged,
+            Action<Action<string>> checkUpdateNow,
             Func<SystemSnapshot> snapshotProvider)
         {
             InitializeComponent();
@@ -279,6 +277,7 @@ namespace task_monitor
             _clashApiChanged = clashApiChanged;
             _updateCheckChanged = updateCheckChanged;
             _updateSourceChanged = updateSourceChanged;
+            _checkUpdateNow = checkUpdateNow;
             _snapshotProvider = snapshotProvider;
 
             OnLeftSwitch.IsOn = overlayOnLeft;
@@ -415,6 +414,7 @@ namespace task_monitor
             _alignWatch = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _alignWatch.Tick += (s, e) => { if (_loaded) RefreshAnchorAvailability(); };
             _alignWatch.Start();
+
             Activated += (s, e) => { if (_loaded) RefreshAnchorAvailability(); };
             Closed += (s, e) => { _alignWatch?.Stop(); _alignWatch = null; };
         }
@@ -469,6 +469,64 @@ namespace task_monitor
         }
 
         private void ReportItemOrder() => _itemOrderChanged?.Invoke(CurrentItemOrder());
+
+        /// <summary>
+        /// WiFi 查询日志（2026-11-29）：设置 → 采样项目 → 网络 → 「WiFi 查询日志」右侧按钮。
+        ///
+        /// <para>把"程序什么时候查过 WiFi"交给用户自己核对：点一下直接打开 logs 目录，
+        /// 里面 task_monitor-YYYY-MM-DD.log 会记 [WiFi] 请求详情 … 命中缓存 / 调用 wlanapi。
+        /// 目录用 AppPaths.LogsDir 取 —— 与程序写日志的地方同一来源，不会打开一个空文件夹。</para>
+        /// </summary>
+        private void OpenLogsButton_Click(object sender, RoutedEventArgs e)
+        {
+            // 2026-11-29（用户）：不管覆盖层摆在哪儿，这个按钮都必须能打开**本次运行真正在写**的目录。
+            // 所以每次点击都重新解析 AppPaths（与 Logger 同源），而不是缓存路径；
+            // 目录不存在就建；建不出来再退回 exe 旁的 logs；最后都用资源管理器打开。
+            string dir = null;
+            try
+            {
+                dir = AppPaths.LogsDir;
+                System.IO.Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("日志目录解析/创建失败：" + ex.Message);
+            }
+
+            if (string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir))
+            {
+                try
+                {
+                    dir = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs");
+                    System.IO.Directory.CreateDirectory(dir);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("退回 exe 目录建 logs 失败：" + ex.Message);
+                    dir = null;
+                }
+            }
+
+            if (string.IsNullOrEmpty(dir))
+            {
+                Logger.Warn("打开日志目录失败：两个候选路径都不可用");
+                return;
+            }
+
+            try
+            {
+                Logger.Info($"打开日志目录：{dir}");
+                var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + dir + "\"")
+                {
+                    UseShellExecute = true
+                };
+                System.Diagnostics.Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("打开日志目录失败：" + ex.Message);
+            }
+        }
 
         private void ResetItemOrder_Click(object sender, RoutedEventArgs e)
         {
@@ -589,13 +647,9 @@ namespace task_monitor
         }
 
         /// <summary>
-        /// 展开时箭头朝上（⌃，提示「点这里收起」），收起时朝下（⌄，提示「点这里展开」）。
-        /// 直接赋 Icon，不靠模板 Trigger —— Trigger 里对 FontIcon.Icon 的 setter 实测不生效。
-        /// </summary>
-        /// <summary>
-        /// 箭头随折叠状态转 180°（0° = 朝上 = 已展开；180° = 朝下 = 已收起）。
-        /// 用旋转而不是「换图标」：换图标是一帧内跳变，看着生硬（2026-11-16 用户反馈）。
-        /// </summary>
+        /// <summary>折叠箭头：用旋转 180° 而不是换图标（换图标是一帧跳变，生硬）。
+        /// 0° = 展开（⌃）；180° = 收起（⌄）。图标直接赋值 —— 模板 Trigger 里设
+        /// FontIcon.Icon 实测不生效。</summary>
         private static void ApplyChevron(System.Windows.Media.RotateTransform chevron, bool expanded)
         {
             if (chevron == null) return;
@@ -854,7 +908,7 @@ namespace task_monitor
             {
                 DiskPickCombo.Items.Add(new ComboBoxItem
                 {
-                    Content = $"磁盘 {selectedIndex}（未连接）",
+                    Content = $"硬盘 {selectedIndex}（未连接）",
                     Tag = selectedIndex,
                 });
                 sel = DiskPickCombo.Items.Count - 1;
@@ -1156,18 +1210,10 @@ namespace task_monitor
             _overlayGraphColorChanged?.Invoke(string.IsNullOrEmpty(hex) ? null : hex);
         }
 
-        /// <summary>
-        /// 任务栏「左对齐」时 CalcPosition 只走托盘分支：左端被开始按钮和图标占满，没有空位，
-        /// 所以「任务栏最左端」「贴近开始按钮」以及「开关关闭（固定最左端）」都会停靠到托盘左侧。
-        /// 横排时这等于「位置选择整体失效」，所以开关会被**锁死**：自动关闭、点了会弹回来并提示去改系统设置，
-        /// 直到系统改回「居中」才解锁（2026-11-10 用户要求）。
-        /// 竖排不走这套 —— 那边由 CalcPositionVertical 自动避开开始按钮，与对齐方式无关。
-        /// </summary>
-        /// <summary>
-        /// 每隔 1 秒主动查一次对齐方式。只挂 <c>Window.Activated</c> 是不够的 —— 用户改完系统设置
-        /// 如果没点回这个窗口，它永远不 Activation，锁定就永远不会发生（2026-11-10 实测「没有自动关闭」）。
-        /// 状态没变就直接返回，避免每秒重设一遍 Description。
-        /// </summary>
+        /// <summary>左对齐任务栏下"位置选择"整体失效 → 把开关锁死（自动关闭、点了弹回并提示去改系统设置），
+        /// 直到系统改回"居中"。竖排不走这套（CalcPositionVertical 自己避开开始按钮）。
+        /// 这里每秒主动查一次对齐方式 —— 只挂 Activated 不够，用户改完系统设置不点回本窗口就永远不会触发。
+        /// 状态没变直接返回，避免每秒重设 Description。</summary>
         private void RefreshAnchorAvailability()
         {
             bool vertical = TaskbarWindow.IsTaskbarVertical();
@@ -1456,13 +1502,177 @@ namespace task_monitor
 
         private void AnchorLockedHintClose_Click(object sender, RoutedEventArgs e) => HideAnchorLockedHint();
 
+        // ---------- 导出诊断包（2026-11-30 要求）----------
+        // 打包 logs 全部 + settings.yaml + 系统信息.txt → 桌面\TaskMonitor-诊断-时间.zip。
+        // 只读本地文件。注意：日志文件正被本进程的写入器打开，必须用 FileShare.ReadWrite 读，
+        // 否则 CreateEntryFromFile 会被"文件被占用"拒掉（2026-12-01 实测：zip 里只剩 2 个文件）。
+        private void ExportDiagButton_Click(object sender, RoutedEventArgs e)
+        {
+            ExportDiagButton.IsEnabled = false;
+            ExportResultText.Text = "打包中…";
+            try
+            {
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmm");
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string zipPath = System.IO.Path.Combine(desktop, "TaskMonitor-诊断-" + stamp + ".zip");
+                string infoPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "tm-diag-" + stamp + ".txt");
+                WriteSystemInfo(infoPath);
+
+                int added = 0;
+                var failed = new System.Collections.Generic.List<string>();
+
+                using (var zip = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    void AddFile(string path, string entryName)
+                    {
+                        if (!System.IO.File.Exists(path)) { failed.Add(entryName + "（不存在）"); return; }
+                        try
+                        {
+                            using (var src = new System.IO.FileStream(path, System.IO.FileMode.Open,
+                                       System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
+                            {
+                                var entry = zip.CreateEntry(entryName,
+                                    System.IO.Compression.CompressionLevel.Optimal);
+                                using (var dst = entry.Open()) src.CopyTo(dst);
+                            }
+                            added++;
+                        }
+                        catch (Exception ex)
+                        {
+                            failed.Add(entryName + "（" + ex.GetType().Name + "）");
+                        }
+                    }
+
+                    string logs = AppPaths.LogsDir;
+                    int logCount = 0;
+                    if (System.IO.Directory.Exists(logs))
+                    {
+                        foreach (string f in System.IO.Directory.GetFiles(logs, "*.log"))
+                        {
+                            AddFile(f, "logs/" + System.IO.Path.GetFileName(f));
+                            logCount++;
+                        }
+                    }
+                    else
+                    {
+                        failed.Add("logs 目录不存在：" + logs);
+                    }
+
+                    // 2026-12-03（安全检查）：settings.yaml 里有 clashApiSecret 明文。
+                    // 诊断包外发（贴 issue、发邮件）会把这个凭据一起带走 —— 打包前打码。
+                    AddRedactedSettings();
+
+                    void AddRedactedSettings()
+                    {
+                        try
+                        {
+                            string text = System.IO.File.ReadAllText(AppPaths.SettingsFile,
+                                                                      System.Text.Encoding.UTF8);
+                            text = System.Text.RegularExpressions.Regex.Replace(
+                                text,
+                                @"(?im)^(\s*clashApiSecret\s*:\s*).*$",
+                                "$1\"***（已脱敏）\"");
+                            string tmp = System.IO.Path.Combine(
+                                System.IO.Path.GetTempPath(), "tm-settings-" + stamp + ".yaml");
+                            System.IO.File.WriteAllText(tmp, text, System.Text.Encoding.UTF8);
+                            AddFile(tmp, "settings.yaml");
+                            try { System.IO.File.Delete(tmp); } catch { }
+                        }
+                        catch (Exception ex)
+                        {
+                            failed.Add("settings.yaml（" + ex.GetType().Name + "）");
+                        }
+                    }
+                    AddFile(infoPath, "系统信息.txt");
+
+                    if (logCount == 0) failed.Add("logs 里没有 .log 文件：" + logs);
+                }
+                try { System.IO.File.Delete(infoPath); } catch { }
+
+                long size = new System.IO.FileInfo(zipPath).Length;
+                string sizeText = size < 1024 ? size + " B" : (size / 1024) + " KB";
+                ExportResultText.Text = "已导出 " + added + " 个文件 / " + sizeText;
+                Logger.Info($"导出诊断包：{zipPath}（{added} 个文件，{size} 字节）"
+                            + (failed.Count > 0 ? "；未加入：" + string.Join("、", failed) : ""));
+
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe",
+                        "/select,\"" + zipPath + "\"") { UseShellExecute = true });
+                }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                ExportResultText.Text = "导出失败";
+                Logger.Warn("导出诊断包失败", ex);
+                System.Windows.MessageBox.Show(this, "导出失败：" + ex.Message, "导出诊断包",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            }
+            finally
+            {
+                ExportDiagButton.IsEnabled = true;
+            }
+        }
+
+        /// <summary>系统信息.txt：排查时最先看的几项。</summary>
+        private static void WriteSystemInfo(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("TaskMonitor 诊断信息");
+            sb.AppendLine("时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("版本：" + VersionInfo.Current);
+            sb.AppendLine("OS：" + Environment.OSVersion.VersionString + "（64 位进程=" + Environment.Is64BitProcess + "）");
+            sb.AppendLine("机器名：" + Environment.MachineName);
+            sb.AppendLine("数据目录：" + AppPaths.DataDir + (AppPaths.UsingUserDataDir ? "（LOCALAPPDATA）" : "（exe 旁）"));
+            sb.AppendLine("屏幕：" + System.Windows.SystemParameters.PrimaryScreenWidth + "×"
+                          + System.Windows.SystemParameters.PrimaryScreenHeight);
+            sb.AppendLine("处理器数：" + Environment.ProcessorCount);
+            sb.AppendLine("任务栏居中：" + TaskbarWindow.IsTaskbarCenterAligned() + "　竖排：" + TaskbarWindow.IsTaskbarVertical());
+            sb.AppendLine("第三方任务栏工具：" + (App.DetectThirdPartyTaskbar() ?? "无"));
+            System.IO.File.WriteAllText(path, sb.ToString(), System.Text.Encoding.UTF8);
+        }
+
+        // ---------- 打开系统设置（2026-11-30）----------
+        // 只开「设置」应用里的具体页面（ms-settings:），不用 control.exe / 传统控制面板。
+        // 本程序以管理员权限运行，而「设置」是 UWP —— 提权进程直接 Process.Start("ms-settings:…")
+        // 多数系统上毫无反应。转交 explorer.exe 由非提权的资源管理器激活才稳定。
+        private void OpenLocationSettings_Click(object sender, RoutedEventArgs e)
+            => OpenSystemSettings("ms-settings:privacy-location", "位置服务");
+
+        private void OpenTaskbarSettings_Click(object sender, RoutedEventArgs e)
+            => OpenSystemSettings("ms-settings:taskbar", "任务栏");
+
+        private void OpenDisplaySettings_Click(object sender, RoutedEventArgs e)
+            => OpenSystemSettings("ms-settings:display", "显示");
+
+        private void OpenSystemSettings(string uri, string label)
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("explorer.exe", uri)
+                {
+                    UseShellExecute = true,
+                };
+                System.Diagnostics.Process.Start(psi);
+                Logger.Info($"打开系统设置：{label}（{uri}）");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"打开系统设置失败：{label}（{uri}）", ex);
+                System.Windows.MessageBox.Show(this,
+                    "没能自动打开。请手动打开：设置 → " + label,
+                    "打开系统设置", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            }
+        }
+
         private void OnLeftSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded || _suppressToggle) return;
 
             if (_anchorLocked && OnLeftSwitch.IsOn)
             {
-                // 拒绝打开：弹回原位 + 说清楚为什么（2026-11-10 用户要求）
+                // 拒绝打开：弹回原位 + 说清楚为什么（2026-11-10 要求）
                 _suppressToggle = true;
                 OnLeftSwitch.IsOn = false;
                 _suppressToggle = false;
@@ -1591,6 +1801,29 @@ namespace task_monitor
             if (!_loaded) return;
             UpdateSourceCombo.IsEnabled = UpdateCheckSwitch.IsOn;
             _updateCheckChanged?.Invoke(UpdateCheckSwitch.IsOn);
+        }
+
+        // 手动「立即检查」：不看开关；结果写回卡片里的小字，不做弹窗（避免打断）。
+        private void CheckNowButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_checkUpdateNow == null) return;
+            CheckNowButton.IsEnabled = false;
+            UpdateCheckResultText.Text = "检查中…";
+            _checkUpdateNow(result =>
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    CheckNowButton.IsEnabled = true;
+                    switch (result)
+                    {
+                        case "latest": UpdateCheckResultText.Text = "已是最新版本"; break;
+                        case "new": UpdateCheckResultText.Text = "发现新版本，见弹窗"; break;
+                        default: UpdateCheckResultText.Text = result != null && result.StartsWith("error:")
+                                    ? result.Substring(6) : "检查失败";
+                                 break;
+                    }
+                }));
+            });
         }
 
         private void UpdateSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1757,14 +1990,70 @@ namespace task_monitor
             ClashTestButton.IsEnabled = false;
             ClashTestResult.Text = "测试中…";
             ClashTestResult.Foreground = (Brush)FindResource("TextFillColorSecondaryBrush");
-            var (ok, detail) = await Task.Run(() => ClashSampler.TestConnection(address, secret));
-            ClashTestResult.Text = detail;
-            ClashTestResult.Foreground = (Brush)FindResource(ok
-                ? "SystemFillColorSuccessBrush" : "SystemFillColorCriticalBrush");
-            ClashTestButton.IsEnabled = true;
+            bool ok = false;
+            string detail = "测试失败：未知错误";
+            try
+            {
+                string found = null;
+                (ok, detail, found) = await Task.Run(() => ClashSampler.TestConnection(address, secret));
+                // 地址留空时探测到的端口回填进输入框，用户不用再去客户端里翻（2026-12-01）
+                if (ok && !string.IsNullOrEmpty(found))
+                {
+                    ClashAddressBox.Text = found;
+                    detail = detail + "（地址自动填为 " + found + "）";
+                }
+            }
+            catch (Exception ex)
+            {
+                // 不能让它冒到全局：async void 里逃逸的异常会弹"程序遇到未处理的异常"，
+                // 而且按钮会一直停在禁用状态（2026-11-26 静态审查发现）
+                detail = "测试失败：" + ex.GetType().Name + " " + ex.Message;
+                Logger.Warn("Clash 连通性测试抛异常", ex);
+            }
+            finally
+            {
+                // 2026-12-01（实测反馈）：结论一行 + 说明一行；
+                // 失败不再用刺眼的红，改成次要文字色，只有成功才上绿色。
+                string flat = (detail ?? "").Replace(((char)13).ToString(), "");
+                var parts = flat.Split((char)10);
+                ClashTestResult.Text = parts[0];
+                // 2026-12-01（实测反馈）：图标只保留按钮那一个，正文里不再拼 ⓘ。
+                ClashTestResult.Text = parts[0];
+                if (_clashTip != null) _clashTip.IsOpen = false;   // 上一轮的提示先收掉
+                ClashTestResult.ToolTip = detailsLong(detail);
+                ClashTestInfoButton.Visibility = parts.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+                ClashTestInfoButton.ToolTip = detailsLong(detail);
+                ClashTestResult.Foreground = (Brush)FindResource(ok
+                    ? "SystemFillColorSuccessBrush" : "TextFillColorSecondaryBrush");
+                ClashTestButton.IsEnabled = true;
+            }
         }
 
-        private const string GitHubUrl = "https://github.com/linesoft2/TaskMonitor";
+        /// <summary>把「结论 + 说明」的多行文本压成一行，给 ToolTip 用。</summary>
+        private static string detailsLong(string detail)
+        {
+            if (string.IsNullOrEmpty(detail)) return null;
+            string one = detail.Replace(((char)13).ToString(), " ").Replace(((char)10).ToString(), " ｜ ");
+            return one.Trim();
+        }
+
+        // 反复点「测试连接」时复用同一个提示窗口：每次 new 会留下几十条不消失的提示（2026-12-01 实测）
+        private ToolTip _clashTip;
+
+        /// <summary>点「ⓘ」展开说明；再点一次收起（鼠标不便悬停时也能看）。</summary>
+        private void ClashTestInfoButton_Click(object sender, RoutedEventArgs e)
+        {
+            string text = ClashTestResult.ToolTip as string;
+            if (string.IsNullOrEmpty(text)) return;
+
+            if (_clashTip == null)
+                _clashTip = new ToolTip { PlacementTarget = ClashTestInfoButton, StaysOpen = false };
+            _clashTip.Content = text;
+            _clashTip.IsOpen = !_clashTip.IsOpen;
+        }
+
+        private const string GitHubUrl = "https://github.com/yimeng007/TaskMonitor";
+        private const string UpstreamUrl = "https://github.com/linesoft2/TaskMonitor";
         private const string AcknowledgementsUrl = "https://github.com/linesoft2/TaskMonitor#参考--致谢--开源许可";
 
         // The nav pane's 类别 switch. Only ever flips the four pages' Visibility —
@@ -1831,6 +2120,8 @@ namespace task_monitor
         }
 
         private void GitHubCard_Click(object sender, RoutedEventArgs e) => OpenUrl(GitHubUrl);
+
+        private void UpstreamCard_Click(object sender, RoutedEventArgs e) => OpenUrl(UpstreamUrl);
 
         private void AcknowledgementsCard_Click(object sender, RoutedEventArgs e) => OpenUrl(AcknowledgementsUrl);
 

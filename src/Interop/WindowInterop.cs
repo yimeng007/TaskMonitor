@@ -232,6 +232,20 @@ namespace task_monitor
         [DllImport("user32.dll")]
         public static extern bool InvalidateRect(IntPtr hWnd, ref RECT lpRect, bool bErase);
 
+        [DllImport("user32.dll")]
+        public static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
+
+        [DllImport("user32.dll")]
+        public static extern bool UpdateWindow(IntPtr hWnd);
+
+        /// <summary>整窗失效 + 立即绘制（同步）。2026-11-28：覆盖层搬位置后擦掉旧位置残影。</summary>
+        public static void RedrawNow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            InvalidateRect(hWnd, IntPtr.Zero, true);
+            UpdateWindow(hWnd);
+        }
+
         [DllImport("user32.dll", ExactSpelling = true)]
         public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
 

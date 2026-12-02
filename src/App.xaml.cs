@@ -77,6 +77,9 @@ namespace task_monitor
             iNKORE.UI.WPF.Modern.Common.ShadowAssist.UseBitmapCache = false;
             Logger.Init();
             CrashReporter.Install();
+            // 冷启动诊断（2026-11-25）：静态构造到这里的耗时，配合 OnStartup 首行日志可算出
+            // "开机后 2 秒空档"到底花在 BAML/主题加载还是提权检查上。
+            _procStartTick = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         protected override void OnStartup(StartupEventArgs e)
@@ -84,6 +87,12 @@ namespace task_monitor
             // UI-thread crash hook FIRST — before the elevation gate, so even the
             // ConsentDialog path is covered. One fault must never silently kill the
             // process: report it, and only exit when the user picks 退出 in the dialog.
+            if (_procStartTick != 0)
+            {
+                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _procStartTick) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Logger.Info($"启动诊断：进程起到 OnStartup 用时 {ms:F0}ms");
+            }
+
             DispatcherUnhandledException += (s, e2) =>
             {
                 e2.Handled = true;
@@ -109,6 +118,14 @@ namespace task_monitor
             if (!createdNew)
             {
                 Logger.Info("全局互斥体已存在——通知正在运行的实例显示位置，本实例退出");
+                // 计划任务每 10 分钟的"看门狗"启动：已有实例就静默退出，不弹界面（2026-11-25）
+                if (Array.Exists(e.Args, a => string.Equals(a, "--watchdog", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Logger.Debug("看门狗启动：已有实例在运行，静默退出");
+                    Shutdown();
+                    return;
+                }
+
                 try { _secondInstanceEvent.Set(); }
                 catch (Exception ex) { Logger.Warn("通知正在运行的实例失败", ex); }
                 Shutdown();
@@ -136,7 +153,16 @@ namespace task_monitor
 
             base.OnStartup(e);
 
+            Logger.SessionMark("启动");
+            // diag 频道平时只有分割线，用户会疑"为什么没有内容"——写一行说明它是异常专用频道。
+            Logger.Info(Logger.LogChannel.Diag,
+                "diag 只记录异常：心跳停滞 / 停滞位置 / 取证栈 / 恢复；没有这些行 = 本次运行正常");
             Logger.Info($"启动 — 版本 {VersionInfo.Current}，OS {Environment.OSVersion}，Win11+={TaskbarWindow.IsWin11OrLater}");
+            // 构建标记（2026-11-28）：同一版本号会多次出测试包，靠这行区分"跑的是哪一份"。
+            Logger.Info("构建标记：2026.11.29.2-c2-08（去个人化）");
+            // B2（评审）：用户问"配置/日志去哪了"时，日志必须能回答 —— 数据目录可能是
+            // exe 旁边（绿色便携），也可能是 %LOCALAPPDATA%\TaskMonitor（桌面/只读目录运行时）。
+            Logger.Info($"数据目录：{AppPaths.DataDir}（来源={(AppPaths.UsingUserDataDir ? "LOCALAPPDATA" : "exe 旁")}）");
 
             // 最低系统要求 = **Windows 10**。三层依赖叠加，Win7 / Win8 都过不了：
             //   ① 覆盖层是 D3D11 → DXGI flip-model → D2D1 → **DirectComposition**（Win8.1 起）
@@ -198,6 +224,7 @@ namespace task_monitor
             // in the log, because the stalled thread is the very thread that would write it.
             StartOverlayWatchdog();
 
+
             // Pre-warm WPF: the overlay is a native Win32 window, so without this the
             // FIRST WPF window ever shown is the user's first click — which then eats
             // the whole cold-start tax (render thread/D3D, JIT, BAML, style realization,
@@ -217,7 +244,33 @@ namespace task_monitor
                 // dialog on a graceful exit). Skip when stopping; Prewarm itself also
                 // never throws (it is a pure optimization).
                 if (_stopping) return;
-                new DetailWindow(_sampling).Prewarm();
+                // 分步预热（2026-11-25）：原来一口气建 5 个视图，占住 UI 线程约 1~2 秒，
+                // 用户这时点任务栏会"没反应"。改为一步一个视图、每步让出一帧；
+                // 用户一旦开窗（_detail != null）就放弃剩余步骤，优先响应点击。
+                var warmer = new DetailWindow(_sampling);
+                var prewarmWatch = System.Diagnostics.Stopwatch.StartNew();
+                int prewarmIndex = 0;
+                Action prewarmStep = null;
+                prewarmStep = () =>
+                {
+                    if (_stopping || _detail != null)
+                    {
+                        warmer.PrewarmAbort();
+                        Logger.Debug($"预热中止（{prewarmWatch.ElapsedMilliseconds}ms，用户已抢先）");
+                        return;
+                    }
+                    if (!warmer.PrewarmStep(prewarmIndex))
+                    {
+                        warmer.PrewarmFinish();
+                        Logger.Debug($"预热完成（5 个视图 {prewarmWatch.ElapsedMilliseconds}ms）");
+                        TrimMemorySoon("详情预热后");
+                        return;
+                    }
+                    prewarmIndex++;
+                    Dispatcher.BeginInvoke(prewarmStep, System.Windows.Threading.DispatcherPriority.Background);
+                };
+                if (warmer.PrewarmBegin())
+                    Dispatcher.BeginInvoke(prewarmStep, System.Windows.Threading.DispatcherPriority.Background);
                 TrimMemorySoon("详情预热后");
             }), System.Windows.Threading.DispatcherPriority.Background);
 
@@ -249,45 +302,78 @@ namespace task_monitor
             _pinned.Clear();
         }
 
+        // ============ 退出（三条路径共用下面两个步骤）============
+        // 手动关闭：OnExit 全流程；注销/关机：FastShutdown 先跑完，OnExit 只补最后一步。
+
+        /// <summary>停掉所有还会自己跑的东西（定时器 + 两条后台线程）。不 Join。</summary>
+        private void StopRuntimeWork()
+        {
+            // 低级钩子必须先卸：进程退出后钩子不再被泵消息，系统会为每次输入等约 5 秒
+            try { LowLevelMouse.Uninstall(); } catch { }
+            try { _overlayWatch?.Stop(); } catch { }
+            try { UpdateChecker.Stop(); } catch { }
+
+            // 2026-11-28（VM Win10 实测定案）：退出**必须**等覆盖层收尾。
+            // 上游 gotchas §1 要求：进程退出前要跑完 TeardownOverlay（含 RestoreMinWindow），
+            // 否则经典任务栏的按钮带会一直保持被我们收缩后的宽度，直到 explorer 自己重排。
+            // 实测（Win10 19045 经典任务栏）join 只需 10~27 ms，宿主 Win11 5~6 ms，
+            // 远低于 StopAll 的 120 ms/线程上限 —— 换来的是"退出必恢复按钮带"。
+            try { _taskbars?.StopAll(); } catch { }
+            try { TaskbarWindow.ReleaseNativeCallChannel(); } catch { }
+            try { _sampling.StopFast(); } catch { }
+        }
+
+        /// <summary>退出前落盘一次：本月流量 + 设置（整份覆盖写，只写这一次）。</summary>
+        private void SaveConfigForExit()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try { NetUsage.Store(_config); } catch { }
+            long storeMs = sw.ElapsedMilliseconds;
+            try { TrySaveConfig(); } catch { }
+            Logger.Debug($"落盘明细：流量 {storeMs}ms + 设置 {sw.ElapsedMilliseconds - storeMs}ms");
+        }
+
         protected override void OnExit(ExitEventArgs e)
         {
             var exitWatch = System.Diagnostics.Stopwatch.StartNew();
             Logger.Info("退出");
             _stopping = true;
 
-            // 先把还开着的设置页 / 详情窗关掉：窗口晚于 taskbar 停机会在拆解阶段还挂着
-            // 渲染资源与 COM 引用，退出会明显变慢（18.2 的"快速关闭"就是靠这个顺序）。
+            // 会话结束路径已经落盘并清理过（注销时 Shell_NotifyIcon 会阻塞在正在退出的
+            // Explorer 上，实测卡 15 秒）—— 这里只丢 mutex 就走。
+            if (_sessionEndingHandled)
+            {
+                try { _singleInstanceMutex?.Dispose(); } catch { }
+                Logger.Info($"退出完成（会话结束路径）：用时 {exitWatch.ElapsedMilliseconds}ms");
+                Logger.SessionMark("退出（会话结束）");
+                base.OnExit(e);
+                return;
+            }
+
+            // 窗口先关：晚于覆盖层停机会在拆解阶段挂着渲染资源与 COM 引用，退出明显变慢。
             try { CloseWindowsForExit(); } catch (Exception ex) { Logger.Debug("退出时关窗口失败：" + ex.Message); }
-            // 先摘掉托盘图标：留着会在托盘里停一个点不动的死图标，直到用户划过它。
-            _tray?.Dispose();
+            Logger.Debug($"退出步骤·关窗 {exitWatch.ElapsedMilliseconds}ms");
+
+            try { _tray?.Dispose(); } catch { }
             _tray = null;
             _secondInstanceWait?.Unregister(null);
             _secondInstanceWait = null;
             _secondInstanceEvent?.Dispose();
             _secondInstanceEvent = null;
-            // Flush a pending 透明度 debounce first: the timer dies with the dispatcher, so
-            // quitting within its 500ms window silently reverted the last slider step even
-            // though the comment above the timer promises the value still lands.
-            if (_configSaveDebounce?.IsEnabled == true)
-            {
-                _configSaveDebounce.Stop();
-                TrySaveConfig();
-            }
-            // 停掉两个还会自己跑的定时器：看门狗（每 2 秒读已停对象）、更新重试（到点会写 config）。
-            _overlayWatch?.Stop();
-            UpdateChecker.Stop();
-            _taskbars?.StopAll();
-            TaskbarWindow.ReleaseNativeCallChannel();
-            _sampling.Stop();
-            // 退出前把本月流量落盘（采样已停，数值定住了）。可能和上面的 debounce 保存重复一次，
-            // 但 TrySaveConfig 是整体覆盖写，重复没有副作用。
-            NetUsage.Store(_config);
-            TrySaveConfig();
-            // We never took ownership of the mutex (initiallyOwned=false), so there's
-            // nothing to release — just drop the handle. Done explicitly so the lifetime
-            // is unambiguous; process death would close it regardless.
+
+            // debounce 只停不写：末尾 SaveConfigForExit 会整份写盘，这里再写纯属重复 I/O。
+            if (_configSaveDebounce?.IsEnabled == true) _configSaveDebounce.Stop();
+
+            StopRuntimeWork();
+            Logger.Debug($"退出步骤·停线程 {exitWatch.ElapsedMilliseconds}ms");
+
+            SaveConfigForExit();
+            Logger.Debug($"退出步骤·落盘 {exitWatch.ElapsedMilliseconds}ms");
+
+            // 互斥体是 initiallyOwned=false（从未持有），不需要 Release，丢掉句柄即可。
             _singleInstanceMutex?.Dispose();
             Logger.Info($"退出完成：用时 {exitWatch.ElapsedMilliseconds}ms");
+            Logger.SessionMark("退出");
             base.OnExit(e);
         }
 
@@ -360,6 +446,7 @@ namespace task_monitor
             ApplyThemeSetting();
 
             if (IsElevated()) return true;
+
 
             if (_config.ElevationConsent == true)
             {
@@ -551,7 +638,7 @@ namespace task_monitor
             // 向导里的「开机自启动」勾选：**只在用户点了完成时应用**。
             // 跳过（DialogResult=false）表示「别替我决定」，此时保持原状 ——
             // 以前这段在 if/else 之外，跳过了也会按默认勾选把自启打开，与「跳过=保持原样」的
-            // 约定不符（2026-11-16 用户反馈）。
+            // 约定不符（2026-11-16 反馈）。
             if (guide.DialogResult == true
                 && StartupTask.IsEnabledForCurrentExe() != guide.AutoStartChosen)
             {
@@ -588,7 +675,12 @@ namespace task_monitor
             // 运行时仍按旧配置摆到别处。
             if (DetectThirdPartyTaskbar() != null) ForceLeftAnchor();
 
-            _taskbars.SetPlacement(_config.OverlayOnLeft != false, AnchorIndexOf(_config));
+            // 跨系统（Win11 居中 ↔ Win10 左对齐）搬运配置时，先把锚点收敛到当前系统站得住的位置，
+            // 否则会出现"设置说在托盘侧、实际挤在左下角"的错位（2026-11-29 实测）。
+            NormalizeAnchorForCurrentTaskbar();
+            PruneTaskbarDisplaySelections();   // 显示器配置冗余清理（上限 4，删最早）
+
+            ApplyPlacement();
             _taskbars.SetCompactLayout(_config.CompactLayout == true);
             _taskbars.SetShowSeparators(_config.ShowSeparators != false);
             _taskbars.SetOverlayUsageGraph(_config.OverlayUsageGraph == true);
@@ -623,7 +715,18 @@ namespace task_monitor
                 Dispatcher.BeginInvoke(new Action<int, int>(FollowFloatingDrag), dx, dy);
 
             _sampling.Start();
+
+            // 预热 WMI 规格（CPU / 内存）：放后台线程，别挡住首帧（2026-11-24）
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try { CpuSpec.EnsureLoaded(); var _ = MemorySpec.SpecText; } catch { }
+                // 序列化器预热：把 YamlDotNet 的 43ms 反射建表从「退出」挪到「启动后台」
+                try { _config.WarmSerializer(); } catch { }
+            });
             _taskbars.Start(_config.FloatingMode == true, _config.TaskbarDisplays);
+            // 2026-11-28（VM Win10 报「跳过向导后覆盖层落在最左」）：位置在 Start 之前设过一次，
+            // 但覆盖层是 Start 之后才建窗的 —— 再回放一次，保证新窗一定拿到解析后的位置。
+            ApplyPlacement();
             StartTrayIcon();
 
             // 第三方"重写任务栏"的工具（StartAllBack / ExplorerPatcher）会让任务栏嵌入不稳，
@@ -632,9 +735,68 @@ namespace task_monitor
             // （2026-11-20 实测：日志停在"启动 — 版本"，覆盖层不出现，内存却占住）。
             Dispatcher.BeginInvoke(new Action(OfferFloatingModeIfThirdPartyTaskbar),
                 System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+            // 关机 / 注销 / 重启（2026-11-25）：必须走"极速路径" —— 不等线程、不弹窗，
+            // 只做一次落盘 + 摘托盘。否则 Windows 会判定本程序阻止关机，或留下死图标。
+            SessionEnding += OnSessionEnding;
         }
 
+        /// <summary>进程启动时间戳，用于冷启动耗时诊断。</summary>
+        private static long _procStartTick;
+
+        private bool _sessionEndingHandled;
+
         /// <summary>
+        /// 被动关机 / 注销（2026-11-25）：极速路径，不 Join、不弹窗。
+        /// 顺序关键 —— **先落盘**（数据最重要），托盘**最后**：注销时 Shell_NotifyIcon 会阻塞
+        /// （Explorer 正在退出），实测卡住 15 秒；放最后就卡不到数据。
+        /// </summary>
+        private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+        {
+            FastShutdown("会话结束(" + e.ReasonSessionEnding + ")", skipTray: true);
+        }
+
+        /// <summary>测试钩子：让 fast-exit.sentinel 能走一遍"关机/注销"的极速路径。</summary>
+        internal void FastShutdownForTest() => FastShutdown("测试哨兵(模拟注销)", skipTray: true);
+
+        /// <summary>极速退出（关机 / 注销 / 测试哨兵共用），预算 &lt;100ms。</summary>
+        private void FastShutdown(string reason, bool skipTray)
+        {
+            if (_sessionEndingHandled) return;
+            _sessionEndingHandled = true;
+            _stopping = true;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Logger.Info($"极速退出开始：{reason}");
+
+            // ① 先落盘（数据最重要），② 再停线程；两步与手动退出共用同一份实现
+            SaveConfigForExit();
+            Logger.Debug($"极速退出·落盘 {sw.ElapsedMilliseconds}ms");
+            StopRuntimeWork();
+            Logger.Debug($"极速退出·停线程 {sw.ElapsedMilliseconds}ms");
+
+            // ③ 托盘：**注销/关机时直接跳过** —— Explorer 正在退出，Shell_NotifyIcon 会阻塞
+            //    （2026-11-25 23:24 那次注销实测卡了 15 秒）。图标随外壳一起消失，不必自己摘。
+            if (!skipTray)
+            {
+                try { _tray?.Dispose(); } catch (Exception ex) { Logger.Debug("极速退出·摘托盘异常：" + ex.Message); }
+            }
+            _tray = null;
+            Logger.Info($"极速退出完成：{reason}，用时 {sw.ElapsedMilliseconds}ms");
+
+            // 会话结束必须"确实死掉"（2026-11-25 23:52 的教训）：只走 WPF 的 Shutdown 时，
+            // 若有非后台线程（覆盖层 STA 线程）还活着，进程会残留 —— 计划任务因此一直认为
+            // "还在运行"（MultipleInstancesPolicy=IgnoreNew），下次登录就不再启动。
+            // 数据已经落盘，这里直接结束进程最干净。
+            if (skipTray)
+            {
+                Logger.Info("极速退出：会话结束，直接终止进程");
+                // B1（评审）：注销/关机走这条路径时原来不写分割线，日志里只有「启动」没有「退出」，
+                // 事后看起来像崩溃。补一条，写在进程终止之前。
+                Logger.SessionMark("退出（极速）");
+                Environment.Exit(0);
+            }
+        }
+
         /// 检测 StartAllBack / ExplorerPatcher 这类"重写任务栏"的工具，提示一次改用悬浮模式。
         /// 依据：它们接管了任务栏的坐标与窗口结构，本程序嵌入任务栏会与它们抢布局
         /// （上游 issue #2；实测见 资料/03-技术资料/上游issue清查/#2-与StartAllBack不兼容.md）。
@@ -758,6 +920,13 @@ namespace task_monitor
                     found = "StartAllBack";
                 else if (Directory.Exists(Path.Combine(local, "ExplorerPatcher")))
                     found = "ExplorerPatcher";
+                // 另外两个同样会接管任务栏的常见工具（装了即常驻，用目录存在性判断足够）。
+                else if (File.Exists(Path.Combine(pf, "Nilesoft Shell", "shell.exe"))
+                      || File.Exists(Path.Combine(local, "Nilesoft Shell", "shell.exe")))
+                    found = "Nilesoft Shell";
+                else if (Directory.Exists(Path.Combine(pf, "Windhawk"))
+                      || Directory.Exists(Path.Combine(local, "Windhawk")))
+                    found = "Windhawk";
                 else
                 {
                     using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\StartIsBack"))
@@ -776,7 +945,7 @@ namespace task_monitor
 
         // ---------- 托盘图标 ----------
         // 存在的理由：取消置顶后点「显示桌面」，悬浮窗会被桌面盖住，而那之后没有入口能把它
-        // 叫回来（用户 2026-11-11 实报只能「随便点一个网页」）。左键 = 召回，右键 = 同一份菜单。
+        // 叫回来（2026-11-11 实测只能「随便点一个网页」）。左键 = 召回，右键 = 同一份菜单。
         private TrayIcon _tray;
 
         private void StartTrayIcon()
@@ -785,8 +954,8 @@ namespace task_monitor
             _tray = new TrayIcon();
             _tray.LeftClick += OnTrayLeftClick;
             _tray.RightClick += () => ShowTaskbarMenu();
-            // 悬停只显示程序名（用户 2026-11-11 要求去掉后面那串用法说明）。
-            _tray.Show("TaskMonitor");
+            // 悬停只显示程序名（2026-11-11 要求去掉后面那串用法说明）。
+            _tray.Show("TaskMonitor（个人版）");
         }
 
         private void OnTrayLeftClick()
@@ -1026,12 +1195,23 @@ namespace task_monitor
                 if (now - last > threshold)
                 {
                     state.StallLastTick = last;
-                    Logger.Warn($"{kind}心跳停滞：已 {now - last}ms 没有 tick（阈值 {threshold}ms，线程 {nativeThreadId}）；当前步骤={CrashTrace.CurrentStepFor(nativeThreadId)}，最近消息=[{CrashTrace.RecentMessagesFor(nativeThreadId)}]，线程栈={CrashTrace.CaptureStackOf(nativeThreadId)}");
+
+                    // 停滞时取证：**只抓这一次栈**（原实现把 CaptureStackOf 直接嵌在日志串里，
+                    // 一行塞四段信息，读起来很挤；这里拆成多行，抓取次数不变 —— 仍是每段停滞 1 次）。
+                    // 说明：b6 曾另加过一次独立抓取，属于重复（会 SuspendThread 两次），已移除。
+                    int threadIdForTrace = nativeThreadId;
+                    string step = CrashTrace.CurrentStepFor(threadIdForTrace);
+                    string recent = CrashTrace.RecentMessagesFor(threadIdForTrace);
+                    string stack = CrashTrace.CaptureStackOf(threadIdForTrace);
+
+                    Logger.Warn(Logger.LogChannel.Diag, $"{kind}心跳停滞：已 {now - last}ms 没有 tick（阈值 {threshold}ms，线程 {threadIdForTrace}）");
+                    Logger.Warn(Logger.LogChannel.Diag, $"{kind}停滞位置：当前步骤={step}；最近消息=[{recent}]");
+                    Logger.Warn(Logger.LogChannel.Diag, $"{kind}停滞栈（仅诊断，不影响功能）：{stack}");
                 }
             }
             else if (now - last <= interval * 2L)
             {
-                Logger.Warn($"{kind}心跳恢复：本次停滞约 {now - state.StallLastTick}ms");
+                Logger.Warn(Logger.LogChannel.Diag, $"{kind}心跳恢复：本次停滞约 {now - state.StallLastTick}ms");
                 state.StallLastTick = 0;
             }
         }
@@ -1094,6 +1274,43 @@ namespace task_monitor
         // The settings window — at most one; a second menu click re-activates it.
         private SettingsWindow _settings;
 
+        /// <summary>
+        /// 菜单收回的兜底（2026-11-26）：托盘右键菜单偶尔"点桌面不关"，根因是前台激活
+        /// 被系统挡住 → 宿主窗口收不到 Deactivated。这里用低级鼠标钩子直接看坐标。
+        /// </summary>
+        private void ArmMenuDismissWatcher()
+        {
+            LowLevelMouse.ButtonDown -= OnMenuOutsideClick;   // 防重复订阅
+            LowLevelMouse.ButtonDown += OnMenuOutsideClick;
+            LowLevelMouse.Install();
+        }
+
+        private void OnMenuOutsideClick(int x, int y)
+        {
+            if (_taskbarMenu == null || !_taskbarMenu.IsOpen) return;
+            try
+            {
+                // 点在菜单内 → 交给菜单自己处理（它要执行命令）
+                var origin = _taskbarMenu.PointToScreen(new System.Windows.Point(0, 0));
+                var w = _taskbarMenu.ActualWidth;
+                var h = _taskbarMenu.ActualHeight;
+                if (w > 0 && h > 0 &&
+                    x >= origin.X && x <= origin.X + w &&
+                    y >= origin.Y && y <= origin.Y + h)
+                {
+                    return;
+                }
+            }
+            catch { /* 取不到位置就按"点在外面"处理，宁可靠收 */ }
+
+            // 鼠标在菜单外按下：立刻收回（在钩子里改 UI 状态，切回 UI 线程）
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() => { if (_taskbarMenu != null) _taskbarMenu.IsOpen = false; }));
+            }
+            catch { }
+        }
+
         private void ShowTaskbarMenu()
         {
             EnsureTaskbarMenu();
@@ -1123,6 +1340,7 @@ namespace task_monitor
 
             _menuHost.Activate();            // make it the active window so deactivation closes the menu
             _taskbarMenu.IsOpen = true;      // Placement=MousePoint → opens at the cursor
+            ArmMenuDismissWatcher();         // 兜底：点菜单外任何地方都收回（见方法注释）
 
             // 菜单弹出后把 1×1 宿主挪回屏幕外：它刚才为了「按光标 DPI 定位」被放到了鼠标点上，
             // 而它又是**当前活动窗口** —— Windows 会给活动窗口描一圈强调色边框，于是在点击处
@@ -1194,54 +1412,124 @@ namespace task_monitor
             }
             var displays = TaskbarDisplayCatalog.GetDisplays();
             _settings = new SettingsWindow(
-                _config.OverlayOnLeft != false, AnchorIndexOf(_config), OnOverlayPlacementChanged,
-                SupportsSnapToStart(displays, _config.TaskbarDisplays), displays, _config.TaskbarDisplays, OnTaskbarDisplaysChanged,
-                StartupTask.IsEnabledForCurrentExe(), OnAutoStartChanged,
-                ThemeIndexOf(_config.Theme), OnThemeChanged,
-                _config.CompactLayout == true, OnCompactLayoutChanged,
-                _config.ShowSeparators != false, OnShowSeparatorsChanged,
-                _config.ShowNetMonthUsage == true, OnShowNetMonthUsageChanged,
-                _config.ShowNetTodayUsage == true, OnShowNetTodayUsageChanged,
-                _config.NetUsageFixedGb == true, OnNetUsageFixedGbChanged,
-                _config.NetHistoryKeepMonths ?? NetHistory.DefaultKeepMonths, OnNetHistoryKeepMonthsChanged,
-                _config.ShowNetHistory == true, OnShowNetHistoryChanged,
-                _config.OverlayUsageGraph == true, OnOverlayUsageGraphChanged,
-                _config.OverlayGraphColor, OnOverlayGraphColorChanged,
-                _config.ItemOrder, OnItemOrderChanged,
-                _config.FloatingMode == true, OnFloatingModeChanged,
-                _config.FloatingTopmost != false, OnFloatingTopmostChanged,
-                _config.FloatingAllowOutOfBounds == true, OnFloatingAllowOutOfBoundsChanged,
-                _config.FloatingEdgeHide == true, OnFloatingEdgeHideChanged,
-                _config.FloatingFullscreenHide != false, OnFloatingFullscreenHideChanged,
-                _config.FloatingOpacity ?? 1.0, OnFloatingOpacityChanged,
-                _config.SampleIntervalMs ?? 1000, OnSampleIntervalChanged,
-                SamplingMaskOf(_config), OnMetricSamplingChanged,
-                _config.MergeSamePathProcesses != false, OnMergeSamePathChanged,
+                  overlayOnLeft: _config.OverlayOnLeft != false,
+                  anchorIndex: EffectiveAnchorIndex(),
+                  placementChanged: OnOverlayPlacementChanged,
+                  snapToStartSupported: SupportsSnapToStart(displays, _config.TaskbarDisplays),
+                  displays: displays,
+                  selectedDisplays: _config.TaskbarDisplays,
+                  displaySelectionChanged: OnTaskbarDisplaysChanged,
+                  autoStartOn: StartupTask.IsEnabledForCurrentExe(),
+                  autoStartChanged: OnAutoStartChanged,
+                  themeIndex: ThemeIndexOf(_config.Theme),
+                  themeChanged: OnThemeChanged,
+                  compactLayout: _config.CompactLayout == true,
+                  compactLayoutChanged: OnCompactLayoutChanged,
+                  showSeparators: _config.ShowSeparators != false,
+                  showSeparatorsChanged: OnShowSeparatorsChanged,
+                  showNetMonthUsage: _config.ShowNetMonthUsage == true,
+                  showNetMonthUsageChanged: OnShowNetMonthUsageChanged,
+                  showNetTodayUsage: _config.ShowNetTodayUsage == true,
+                  showNetTodayUsageChanged: OnShowNetTodayUsageChanged,
+                  netUsageFixedGb: _config.NetUsageFixedGb == true,
+                  netUsageFixedGbChanged: OnNetUsageFixedGbChanged,
+                  netHistoryKeepMonths: _config.NetHistoryKeepMonths ?? NetHistory.DefaultKeepMonths,
+                  netHistoryKeepChanged: OnNetHistoryKeepMonthsChanged,
+                  netHistoryShow: _config.ShowNetHistory == true,
+                  netHistoryShowChanged: OnShowNetHistoryChanged,
+                  overlayUsageGraph: _config.OverlayUsageGraph == true,
+                  overlayUsageGraphChanged: OnOverlayUsageGraphChanged,
+                  overlayGraphColor: _config.OverlayGraphColor,
+                  overlayGraphColorChanged: OnOverlayGraphColorChanged,
+                  itemOrder: _config.ItemOrder,
+                  itemOrderChanged: OnItemOrderChanged,
+                  floatingMode: _config.FloatingMode == true,
+                  floatingChanged: OnFloatingModeChanged,
+                  floatingTopmost: _config.FloatingTopmost != false,
+                  floatingTopmostChanged: OnFloatingTopmostChanged,
+                  floatingAllowOutOfBounds: _config.FloatingAllowOutOfBounds == true,
+                  floatingAllowOutOfBoundsChanged: OnFloatingAllowOutOfBoundsChanged,
+                  floatingEdgeHide: _config.FloatingEdgeHide == true,
+                  floatingEdgeHideChanged: OnFloatingEdgeHideChanged,
+                  floatingFullscreenHide: _config.FloatingFullscreenHide != false,
+                  floatingFullscreenHideChanged: OnFloatingFullscreenHideChanged,
+                  floatingOpacity: _config.FloatingOpacity ?? 1.0,
+                  floatingOpacityChanged: OnFloatingOpacityChanged,
+                  intervalMs: _config.SampleIntervalMs ?? 1000,
+                  intervalChanged: OnSampleIntervalChanged,
+                  samplingMask: SamplingMaskOf(_config),
+                  samplingChanged: OnMetricSamplingChanged,
+                  mergeSamePath: _config.MergeSamePathProcesses != false,
+                  mergeSamePathChanged: OnMergeSamePathChanged,
                 // The 特定磁盘 picker's items come from the latest snapshot's disk list
                 // (empty while disk sampling is off — the picker then keeps only the
                 // stored pick's （未连接） placeholder).
-                DiskDisplayModeIndexOf(_config), _config.DiskDisplayIndex ?? 0,
-                _sampling.LatestSnapshot?.Disks, OnDiskDisplayChanged,
+                  diskDisplayIndex: DiskDisplayModeIndexOf(_config),
+                  pickedDiskIndex: _config.DiskDisplayIndex ?? 0,
+                  disks: _sampling.LatestSnapshot?.Disks,
+                  diskDisplayChanged: OnDiskDisplayChanged,
                 // Same for the 特定 GPU picker (empty while GPU sampling is off).
-                GpuDisplayModeIndexOf(_config), _config.GpuDisplayIndex ?? 0,
-                _sampling.LatestSnapshot?.Gpus, OnGpuDisplayChanged,
+                  gpuDisplayIndex: GpuDisplayModeIndexOf(_config),
+                  pickedGpuIndex: _config.GpuDisplayIndex ?? 0,
+                  gpus: _sampling.LatestSnapshot?.Gpus,
+                  gpuDisplayChanged: OnGpuDisplayChanged,
                 // 任务栏显示 / 温度来源 / 温度单位 — the 温度来源 picker shares the same
                 // adapter list.
-                GpuTaskbarContentIndexOf(_config), _config.GpuTempIndex ?? -1,
-                GpuTempUnitIndexOf(_config), OnGpuTaskbarContentChanged,
-                _config.NetAdapterId, _config.NetAdapterName,
-                EnumerateNetAdapters(), OnNetAdapterChanged,
-                _config.PublicIpEnabled != false, OnPublicIpLookupChanged,
-                _config.ClashEnabled != false, _config.ClashApiAddress, _config.ClashApiSecret, OnClashApiChanged,
-                _config.UpdateCheckEnabled == true, OnUpdateCheckChanged,
-                UpdateSourceIndexOf(_config), OnUpdateSourceChanged,
+                  gpuContentIndex: GpuTaskbarContentIndexOf(_config),
+                  pickedGpuTempIndex: _config.GpuTempIndex ?? -1,
+                  gpuTempUnitIndex: GpuTempUnitIndexOf(_config),
+                  gpuTaskbarContentChanged: OnGpuTaskbarContentChanged,
+                  netAdapterId: _config.NetAdapterId,
+                  netAdapterName: _config.NetAdapterName,
+                  adapters: EnumerateNetAdapters(),
+                  netAdapterChanged: OnNetAdapterChanged,
+                  publicIpLookupOn: _config.PublicIpEnabled != false,
+                  publicIpLookupChanged: OnPublicIpLookupChanged,
+                  clashEnabled: _config.ClashEnabled != false,
+                  clashApiAddress: _config.ClashApiAddress,
+                  clashApiSecret: _config.ClashApiSecret,
+                  clashApiChanged: OnClashApiChanged,
+                  updateCheckOn: _config.UpdateCheckEnabled == true,
+                  updateCheckChanged: OnUpdateCheckChanged,
+                  updateSourceIndex: UpdateSourceIndexOf(_config),
+                  updateSourceChanged: OnUpdateSourceChanged,
+                  checkUpdateNow: report => UpdateChecker.CheckNowAsync(_config, TrySaveConfig, report),
                 // The About page's live waveform reads the same latest snapshot.
-                () => _sampling.LatestSnapshot);
+                  snapshotProvider: () => _sampling.LatestSnapshot);
             _settings.Closed += (s, e) =>
             {
                 _settings = null;
                 ScheduleIdleTrim();
             };
+            // 先透明，等"画完 + 3 帧"再显示：ContentRendered 那一刻 DWM 的 Mica 还没合成，
+            // 直接上屏会闪一下底色；多等 3 帧（约 50ms）即可。600ms 兜底防窗口被遮挡时一直透明。
+            _settings.Opacity = 0;
+            {
+                int frames = 0;
+                EventHandler onFrame = null;
+                onFrame = (s3, e3) =>
+                {
+                    if (++frames < 3) return;
+                    System.Windows.Media.CompositionTarget.Rendering -= onFrame;
+                    _settings.Opacity = 1;
+                };
+                _settings.ContentRendered += (s2, e2) =>
+                {
+                    // 万一 Rendering 事件不触发（窗口被遮挡等），600ms 兜底显示，别让窗口一直透明
+                    var fallback = new System.Windows.Threading.DispatcherTimer
+                    {
+                        Interval = TimeSpan.FromMilliseconds(600),
+                    };
+                    fallback.Tick += (s4, e4) =>
+                    {
+                        fallback.Stop();
+                        System.Windows.Media.CompositionTarget.Rendering -= onFrame;
+                        _settings.Opacity = 1;
+                    };
+                    fallback.Start();
+                    System.Windows.Media.CompositionTarget.Rendering += onFrame;
+                };
+            }
             _settings.Show();
             _settings.Activate();
         }
@@ -1283,6 +1571,135 @@ namespace task_monitor
             TrySaveConfig();
             _taskbars.SetPlacement(onLeft, anchor);
             CloseDetail();
+        }
+
+        /// <summary>
+        /// 任务栏显示器配置清理：丢弃枚举不到的、同 ID 去重、总数上限 4（超出删最早）。
+        /// 枚举结果为空（远程桌面等）时一律不动，避免把用户配置清空。
+        /// </summary>
+        private void PruneTaskbarDisplaySelections()
+        {
+            try
+            {
+                var list = _config.TaskbarDisplays;
+                if (list == null || list.Count == 0) return;
+
+                var displays = TaskbarDisplayCatalog.GetDisplays();
+                if (displays == null || displays.Count == 0) return;   // 读不到就别清
+
+                var alive = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var d in displays) if (!string.IsNullOrEmpty(d.Id)) alive.Add(d.Id);
+
+                var kept = new System.Collections.Generic.List<TaskbarDisplaySelection>();
+                var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int droppedMissing = 0, droppedDup = 0;
+
+                foreach (var s in list)
+                {
+                    if (s == null || string.IsNullOrEmpty(s.Id)) continue;
+                    if (!alive.Contains(s.Id)) { droppedMissing++; continue; }
+                    if (!seen.Add(s.Id)) { droppedDup++; continue; }
+                    kept.Add(s);
+                }
+
+                int droppedOldest = 0;
+                while (kept.Count > 4) { kept.RemoveAt(0); droppedOldest++; }   // 最早的在前，先删最早的
+
+                if (droppedMissing + droppedDup + droppedOldest > 0)
+                {
+                    _config.TaskbarDisplays = kept;
+                    TrySaveConfig();
+                    Logger.Info($"任务栏显示器配置已清理：失效 {droppedMissing} 条 / 重复 {droppedDup} 条 / 超上限删最早 {droppedOldest} 条 → 现保留 {kept.Count} 条（上限 4）");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug("显示器配置清理跳过：" + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 2026-11-29：**跨系统搬运配置时的锚点归一化**。
+        ///
+        /// <para>场景：Win11 任务栏居中，可以把监控条摆在「开始按钮旁」（anchor=1）；
+        /// 同一份 settings.yaml 搬到 Win10（任务栏左对齐）后，左端被开始按钮和图标占满，
+        /// anchor 0/1 都没有立足之地 —— 结果就是界面提示"已锁定、停在托盘左侧"，
+        /// 实际覆盖层却挤在左下角（2026-11-29 实测的 bug）。</para>
+        ///
+        /// <para>规则：**只要任务栏是横向且不居中（Win10 经典 / 左对齐），锚点一律收敛到 2（贴近系统托盘）**，
+        /// 并写回配置。这样：
+        /// ① Win10 上永远在右侧，且与设置页的"已锁定"文案一致；
+        /// ② 再搬回 Win11 时仍是 2（右侧，稳定），想放回开始旁由用户在设置里手动改；
+        /// ③ 竖排任务栏不动（那边由 CalcPositionVertical 自己避开开始按钮）。</para>
+        /// </summary>
+        /// <returns>true 表示本次做了收敛（调用方可据此记日志）。</returns>
+        private bool NormalizeAnchorForCurrentTaskbar()
+        {
+            try
+            {
+                if (TaskbarWindow.IsTaskbarVertical()) return false;
+                if (TaskbarWindow.IsTaskbarCenterAligned()) return false;   // 居中：左端有真空位，保持用户选择
+                int stored = AnchorIndexOf(_config);
+                if (stored >= 2) return false;                             // 已经是托盘侧
+                _config.OverlayAnchor = 2;
+                _config.OverlaySnapToStart = null;   // 必须清掉，否则 AnchorIndexOf 会回退成 1
+                _config.OverlayOnLeft = null;
+                TrySaveConfig();
+                Logger.Info($"位置自动切换：任务栏靠左（无居中空位，原锚点={stored}）→ 贴近系统托盘，并锁定位置开关");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug("位置归一化跳过：" + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 2026-11-29（第二次反馈）：**靠左任务栏下，开关的两种状态都统一落到托盘侧**。
+        ///
+        /// <para>开关"关"在代码里的原义是"固定任务栏最左端"；但 Win10 经典任务栏是**左对齐**的，
+        /// 左端被开始按钮和任务图标占满 —— 关掉开关后覆盖层就挤在左下角，看起来像 bug。
+        /// 要求：这种系统上一律"贴着右侧托盘"（与"开 + 贴近系统托盘"同一位置），
+        /// 等任务栏改回居中（Win11）再按用户的开关与下拉执行。</para>
+        ///
+        /// <para>产出两个参数，直接喂 <c>SetPlacement</c>：
+        /// onLeft=true 表示"听 anchor"，anchor=2 就是托盘侧；竖排任务栏不参与这个收敛。</para>
+        /// </summary>
+        /// <summary>
+        /// 摆放参数。靠左的横向任务栏上，开关"关"（=最左端）会挤在开始按钮旁 ——
+        /// 一律按托盘侧摆；居中/竖排则完全听用户设置。锚点收敛只在 <see cref="EffectiveAnchorIndex"/> 一处。
+        /// </summary>
+        private void EffectivePlacement(out bool onLeft, out int anchor)
+        {
+            anchor = EffectiveAnchorIndex();
+            onLeft = _config.OverlayOnLeft != false;
+            try
+            {
+                if (!TaskbarWindow.IsTaskbarVertical() && !TaskbarWindow.IsTaskbarCenterAligned())
+                    onLeft = true;      // 靠左 + 横向：强制"听 anchor"，anchor 此时已收敛为 2
+            }
+            catch { }
+        }
+
+        /// <summary>按当前配置摆一次位置（内联写法抽出来的唯一入口）。</summary>
+        private void ApplyPlacement()
+        {
+            EffectivePlacement(out bool onLeft, out int anchor);
+            _taskbars.SetPlacement(onLeft, anchor);
+        }
+
+        /// <summary>摆放时**实际生效**的锚点：在 AnchorIndexOf 之上再套一层系统能力收敛（不写盘）。</summary>
+        private int EffectiveAnchorIndex()
+        {
+            int stored = AnchorIndexOf(_config);
+            try
+            {
+                if (!TaskbarWindow.IsTaskbarVertical() && !TaskbarWindow.IsTaskbarCenterAligned() && stored < 2)
+                    return 2;
+            }
+            catch { }
+            return stored;
         }
 
         // 任务栏位置按索引存：0 = 最左端，1 = 贴近开始按钮，2 = 贴近系统托盘。
@@ -1425,9 +1842,39 @@ namespace task_monitor
             return uint.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint v) ? v : 0;
         }
 
-        // DWM 的 ColorizationColor 是 0xAARRGGBB，低 24 位本身就是 0xRRGGBB，直接取即可。
+        // 2026-12-03（实测：系统强调色改蓝，程序仍显示红）：
+        // 原来只读 DWM\ColorizationColor —— 那是"标题栏/边框色"，Win11 默认"自动"时**不跟强调色**。
+        // 强调色本身在 Explorer\Accent 下，两个来源都是 0xAABBGGRR（低位是 B，不是 R），要交换。
         private static uint SystemAccentRgb()
         {
+            // ① 用户选的强调色（Explorer\Accent\AccentColorMenu，0xAABBGGRR）
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                           @"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"))
+                {
+                    if (key?.GetValue("AccentColorMenu") is int v && (v & 0xFFFFFF) != 0)
+                        return (uint)(((v & 0xFF) << 16) | (v & 0x00FF00) | ((v >> 16) & 0xFF));
+                }
+            }
+            catch { }
+
+            // ② 强调色调色板第 4 档（AccentPalette，32 字节，每 4 字节一组 RGB，第 4 组是标准档）
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                           @"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"))
+                {
+                    if (key?.GetValue("AccentPalette") is byte[] pal && pal.Length >= 15)
+                    {
+                        uint rgb = ((uint)pal[12] << 16) | ((uint)pal[13] << 8) | pal[14];
+                        if (rgb != 0) return rgb;
+                    }
+                }
+            }
+            catch { }
+
+            // ③ 兜底：DWM 的 ColorizationColor（0xAARRGGBB，低 24 位即 RRGGBB）
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM"))
@@ -1883,7 +2330,13 @@ namespace task_monitor
                 Icon = new FontIcon { Icon = FluentSystemIcons.DoorArrowLeft_16_Regular, FontSize = 16 },
             };
             exit.SetResourceReference(FrameworkElement.StyleProperty, "DefaultMenuItemStyle");
-            exit.Click += (s, e) => BeginShutdown();
+            exit.Click += (s, e) =>
+            {
+                // 先摘低级鼠标钩子（2026-11-26 实测）：带着它进退出流程，UI 线程停止泵消息后
+                // Windows 会等钩子超时（默认 5 秒）才处理下一次输入 —— 表现为"鼠标卡几秒"。
+                LowLevelMouse.Uninstall();
+                BeginShutdown();
+            };
 
             _taskbarMenu = new ContextMenu
             {
@@ -1959,6 +2412,8 @@ namespace task_monitor
             // The host must be activated for "click elsewhere → close" to work.
             // When it deactivates (user clicked another window), close the menu.
             _menuHost.Deactivated += (s, e) => _taskbarMenu.IsOpen = false;
+            // 菜单关掉（任何原因）就卸掉钩子，绝不留着长期监听输入
+            _taskbarMenu.Closed += (s, e) => { LowLevelMouse.ButtonDown -= OnMenuOutsideClick; LowLevelMouse.Uninstall(); };
         }
     }
 }

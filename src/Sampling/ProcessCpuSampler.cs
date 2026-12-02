@@ -112,7 +112,6 @@ namespace task_monitor
         private ulong _prevIoTickMs;
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
-        private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
 
         // mergeByPath (设置 → 采样项目 → 合并相同程序): build the FULL lists (no early TopN
         // break) and merge same-exe-path rows before the cut — merging after would
@@ -213,7 +212,7 @@ namespace task_monitor
                     Name = e.Name,
                     Pid = e.Pid,
                     CpuPercent = pct,
-                    ExePath = ResolveExePath(e.Pid, e.Name),
+                    ExePath = ProcessPathCache.Resolve(e.Pid, e.Name),
                 });
                 if (!mergeByPath && sample.TopProcesses.Count >= TopN) break;
             }
@@ -235,7 +234,7 @@ namespace task_monitor
                     Name = e.Name,
                     Pid = e.Pid,
                     WorkingSetBytes = ws,
-                    ExePath = ResolveExePath(e.Pid, e.Name),
+                    ExePath = ProcessPathCache.Resolve(e.Pid, e.Name),
                 });
                 if (!mergeByPath && sample.TopMemoryProcesses.Count >= TopN) break;
             }
@@ -260,7 +259,7 @@ namespace task_monitor
                     Pid = e.Pid,
                     DiskReadBytesPerSec = e.ReadRate,
                     DiskWriteBytesPerSec = e.WriteRate,
-                    ExePath = ResolveExePath(e.Pid, e.Name),
+                    ExePath = ProcessPathCache.Resolve(e.Pid, e.Name),
                 });
                 if (!mergeByPath && sample.TopDiskProcesses.Count >= TopN) break;
             }
@@ -404,20 +403,5 @@ namespace task_monitor
             return list;
         }
 
-        // ---------- exe path (for the process icon) ----------
-        // Cached per PID across ticks; refetched when the cached path's filename no longer
-        // matches the current image name (cheap PID-reuse guard). Returns null for processes
-        // we can't open (protected/system) — the UI shows its default icon for those.
-        private string ResolveExePath(int pid, string imageFileName)
-        {
-            if (_exeByPid.TryGetValue(pid, out string cached) &&
-                (cached == null || string.IsNullOrEmpty(imageFileName) ||
-                 cached.EndsWith(imageFileName, StringComparison.OrdinalIgnoreCase)))
-                return cached;
-
-            string path = SystemInfo.QueryProcessImageFileName(pid);
-            _exeByPid[pid] = path;
-            return path;
-        }
     }
 }

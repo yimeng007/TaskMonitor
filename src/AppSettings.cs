@@ -430,7 +430,7 @@ namespace task_monitor
 
         /// <summary>
         /// 「网络」详情弹窗里是否显示「往月：…」那一行。null/false = 不显示 —— **默认关**：
-        /// 这是给想对月账的人用的附加信息，多数人只需要「本月 / 今日」两行（用户 2026-11-12 定）。
+        /// 这是给想对月账的人用的附加信息，多数人只需要「本月 / 今日」两行（2026-11-12 定）。
         /// 关掉只影响显示，历史照样按月记录。
         /// </summary>
         public bool? ShowNetHistory { get; set; }
@@ -479,20 +479,47 @@ namespace task_monitor
             }
         }
 
+        /// <summary>
+        /// 序列化器只建一次（2026-11-26）：每次 Save 都 new SerializerBuilder 会重新走一遍
+        /// 反射建 schema，实测占了退出的 50ms 里的一大半。Builder 构建完即可安全复用。
+        /// </summary>
+        private static readonly ISerializer _serializer = new SerializerBuilder()
+            .WithNamingConvention(CamelCaseNamingConvention.Instance)
+            .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
+            .Build();
+
+        /// <summary>上次写盘的内容；一样就跳过磁盘写入（退出时最常见的路径）。</summary>
+        private string _lastSavedYaml;
+
+        /// <summary>
+        /// 预热序列化器（2026-11-26）：YamlDotNet 第一次 Serialize 要走反射建类型描述，
+        /// 实测吃 43ms —— 放在退出路径上就是"退出慢"的主因。启动后在后台跑一次即可。
+        /// </summary>
+        internal void WarmSerializer()
+        {
+            try { _serializer.Serialize(this); } catch { }
+        }
+
         public void Save()
         {
-            var serializer = new SerializerBuilder()
-                .WithNamingConvention(CamelCaseNamingConvention.Instance)
-                .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
-                .Build();
+            var serializer = _serializer;
             // Atomic swap. The old Delete-then-Move left a window in which settings.yaml did
             // not exist at all: a kill there (or a failing Move — AV holding the file) lost
             // every setting for good, while the complete .tmp sat there unread. File.Replace
             // does the exchange in one step, so the live file is always readable.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string yaml = serializer.Serialize(this);
+            long serMs = sw.ElapsedMilliseconds;
+            if (yaml == _lastSavedYaml) return;          // 内容没变：不碰磁盘、不记日志
             var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, serializer.Serialize(this));
+            File.WriteAllText(tmp, yaml);
             if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
             else File.Move(tmp, FilePath);
+            _lastSavedYaml = yaml;
+            // 只在"慢"的时候记：正常写盘 1~2ms，每 30 秒记一条会把日志撑大（2026-11-26 清理）
+            long writeMs = sw.ElapsedMilliseconds - serMs;
+            if (serMs >= 5 || writeMs >= 5)
+                Logger.Debug($"设置保存偏慢：序列化 {serMs}ms + 写盘 {writeMs}ms（{yaml.Length} 字符）");
         }
     }
 }

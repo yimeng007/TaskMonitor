@@ -48,7 +48,10 @@ namespace task_monitor
 
             ProcessListTip.Attach(ProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(ProcessList);
-        }
+        
+            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            FollowTip.Enable(this);
+}
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
@@ -57,9 +60,26 @@ namespace task_monitor
 
             // System summary footer (live speed / process / thread / handle / uptime).
             SpeedValueRun.Text = s.CpuCurrentMhz > 0 ? $"{s.CpuCurrentMhz / 1000.0:F2} GHz" : "—";
-            ProcessValueRun.Text = s.ProcessCount > 0 ? s.ProcessCount.ToString("N0") : "—";
-            ThreadValueRun.Text = s.ThreadCount > 0 ? s.ThreadCount.ToString("N0") : "—";
-            HandleValueRun.Text = s.HandleCount > 0 ? s.HandleCount.ToString("N0") : "—";
+
+            // 中断 / DPC（2026-11-24）：读不到显示 "—"，不显示 0.0（会让人误以为没有中断）
+            InterruptValueRun.Text = s.CpuInterruptValid ? $"{s.CpuInterruptPct:F1}%" : "—";
+            DpcValueRun.Text = s.CpuInterruptValid ? $"{s.CpuDpcPct:F1}%" : "—";
+
+            // 静态规格：WMI 读不到就整行隐藏
+            if (!string.IsNullOrEmpty(s.CpuSpecText))
+            {
+                CpuSpecRow.Visibility = Visibility.Visible;
+                CpuSpecValueRun.Text = s.CpuSpecText;
+            }
+            else CpuSpecRow.Visibility = Visibility.Collapsed;
+            // 进程/线程/句柄统一格式（2026-11-25）：100 万内完整数字，超了按「万 / 亿」
+            ProcessValueRun.Text = s.ProcessCount > 0 ? CountFormatter.Format(s.ProcessCount) : "—";
+            ThreadValueRun.Text = s.ThreadCount > 0 ? CountFormatter.Format(s.ThreadCount) : "—";
+            HandleValueRun.Text = s.HandleCount > 0 ? CountFormatter.Format(s.HandleCount) : "—";
+
+            if (s.ProcessCount > 0) ProcessValueRun.ToolTip = $"当前 {s.ProcessCount:N0} 个进程";
+            if (s.ThreadCount > 0) ThreadValueRun.ToolTip = $"当前 {s.ThreadCount:N0} 个线程";
+            if (s.HandleCount > 0) HandleValueRun.ToolTip = $"当前 {s.HandleCount:N0} 个句柄";
             UptimeValueRun.Text = FormatUptime(s.UptimeMs);
 
             const int HistoryCapacity = 60;
@@ -104,11 +124,8 @@ namespace task_monitor
         // ---------- Theming: tooltip surfaces + paint the charts with the iNKORE accent ----------
         public void ApplyTheme(bool dark)
         {
-            var tipBackground = dark
-                ? new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20))
-                : new SolidColorBrush(Color.FromRgb(0xF3, 0xF3, 0xF3));
-            HistoryTipBorder.Background = tipBackground;
-            CoresTipBorder.Background = tipBackground;
+            TipChrome.ApplyBackground(HistoryTipBorder, dark);
+            TipChrome.ApplyBackground(CoresTipBorder, dark);
 
             ApplyChartTheme();
         }
@@ -129,5 +146,6 @@ namespace task_monitor
             // readable as a usage indicator; the area fill stays at the fainter 48/255.
             CpuCoresChart.FillOpacity = 128.0 / 255.0;
         }
+
     }
 }

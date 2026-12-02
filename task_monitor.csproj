@@ -5,6 +5,8 @@
     <TargetFramework>net48</TargetFramework>
     <RootNamespace>task_monitor</RootNamespace>
     <AssemblyName>task_monitor</AssemblyName>
+    <!-- 公司字段留空：属性页只显示版权，不显示公司（关闭自动生成，改由 AssemblyInfo 提供空值）-->
+    <GenerateAssemblyCompanyAttribute>false</GenerateAssemblyCompanyAttribute>
     <UseWPF>true</UseWPF>
     <!-- Assembly identity + version info. Version is the SINGLE source of truth: the SDK
          generates AssemblyVersion / AssemblyFileVersion / AssemblyInformationalVersion from
@@ -15,14 +17,14 @@
          (see the "本分支相对原版的改动" section at the top of README.md). -->
     <!-- 末位 2 = **个人修改版**（官方版末位是 1）；前面的日期跟随构建日。
          2026-11-12 那次构建跨过了零点，所以从 2026.11.11.2 升到 2026.11.12.2。 -->
-    <Version>2026.11.23.2</Version>
+    <Version>2026.11.29.2</Version>
     <!-- The SDK stamps InformationalVersion with the commit hash unless this is off —
          关于页/更新检测需要纯净的 "1.0.0"。 -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- Win32 FileDescription 来自 AssemblyTitle 属性（不是 NuGet 的 <Title>）。 -->
     <AssemblyTitle>TaskMonitor</AssemblyTitle>
     <Product>TaskMonitor</Product>
-    <Copyright>Copyright © 2026 双霖 (LineSoft)</Copyright>
+    <Copyright>Copyright © 2026 双霖 (LineSoft); Modifications © 2026 yimeng007</Copyright>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <LangVersion>latest</LangVersion>
     <Platforms>AnyCPU</Platforms>
@@ -41,6 +43,21 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+
+  <!-- 个人修改版版本号守卫（2026-12-01）：
+       Version 第四段 = 2 表示「个人修改版」，官方原版是 1。
+       历史上出现过被改成 …1 的情况 —— 程序会自称官方版，更新检测与反馈全对不上。
+       改成编译期硬约束：末位不是 2 就直接报错，改回去才能编。 -->
+  <Target Name="EnsurePersonalBuildRevision" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <_VerCount>$([System.String]::Copy('$(Version)').Split('.').Length)</_VerCount>
+      <_VerRev>$([System.String]::Copy('$(Version)').Split('.')[3])</_VerRev>
+    </PropertyGroup>
+    <Error Condition="'$(_VerCount)' != '4'"
+           Text="版本号必须是四段（如 2026.11.29.2）：当前是「$(Version)」" />
+    <Error Condition="'$(_VerRev)' != '2'"
+           Text="个人修改版末位必须是 2（官方是 1）：当前是「$(Version)」，请改回 …2 再编译。" />
+  </Target>
 
   <ItemGroup>
     <!-- iNKORE.UI.WPF.Modern (iUWM): modern Fluent styles, controls, Mica/Acrylic backdrops, theming. -->
@@ -89,6 +106,11 @@
          /connections payload (ClashSampler) — a GAC framework assembly, so Costura
          (which only embeds copied package DLLs) is unaffected. -->
     <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <!-- System.Management: 只为内存规格（Win32_PhysicalMemory 等），启动时读一次并缓存，
+         不进每秒采样。GAC 框架程序集，Costura 不受影响。 -->
+    <Reference Include="System.Management" />
   </ItemGroup>
 
 </Project>

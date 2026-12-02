@@ -56,9 +56,19 @@ namespace task_monitor
         private const int ItemStatusOffset = 0x8;
         private const int ItemValueOffset = 0x10;
 
-        private readonly IntPtr _query;
+        private IntPtr _query;      // B14：改为可清空，Release 时关掉
         private readonly IntPtr _counter;
         private readonly bool _available;
+
+        /// <summary>B14：关掉 PDH 查询并释放非托管缓冲（原来只开不关）。</summary>
+        public void Release()
+        {
+            try { if (_query != IntPtr.Zero) SystemInfo.PdhCloseQuery(_query); } catch { }
+            _query = IntPtr.Zero;
+            try { if (_buf != IntPtr.Zero) Marshal.FreeHGlobal(_buf); } catch { }
+            _buf = IntPtr.Zero;
+            _bufSize = 0;
+        }
 
         // Grow-only buffer for the counter-array read (processes × engines instances).
         private IntPtr _buf = IntPtr.Zero;
@@ -66,7 +76,6 @@ namespace task_monitor
 
         // PID → exe path cache (path query is an OpenProcess per miss; keep across ticks).
         // A null value is cached too (protected process we can't open) so we don't retry it.
-        private readonly Dictionary<int, string> _exeByPid = new Dictionary<int, string>();
 
         public ProcessGpuSampler()
         {
@@ -78,8 +87,10 @@ namespace task_monitor
                     Logger.Warn($"PdhOpenQueryW 失败 rc=0x{rc:X8}——按进程 GPU 列表保持为空");
                     return;
                 }
-                // English counter path so the sampler works on any UI locale (same API the
-                // CPU-speed sampler uses; the GPU Engine counter set itself is locale-named).
+                // 路径恒为英文、用 English 版 API：GPU Engine 计数器集在系统里是本地化名，
+                // 由 PDH 负责把英文路径映射到当前 UI 语言 —— 不随语言改路径。
+                // （若改用普通 PdhAddCounterW，中文系统上会以 PDH_CSTATUS_NO_OBJECT 失败，
+                //   表现为"进程 GPU 列表永远空白且不报错"。）
                 rc = SystemInfo.PdhAddEnglishCounterW(_query, CounterPath, IntPtr.Zero, out _counter);
                 if (rc != 0)
                 {
@@ -365,25 +376,11 @@ namespace task_monitor
             return $"PID {pid}";
         }
 
-        // Cached per PID across ticks. Returns null for processes we can't open (protected/
-        // system/dead) — the UI shows its default icon and "PID {pid}" name for those.
-        // The kernel ImageName from the walk validates the cache: Windows recycles PIDs, and
-        // without the check a recycled PID kept the DEAD process's exe path — the row then
-        // showed the right name (the name comes from the walk) with the previous process's
-        // icon. Same guard as ProcessCpuSampler.ResolveExePath.
         private string ResolveExePath(int pid, Dictionary<int, string> pidToName)
         {
             string imageFileName = null;
             pidToName?.TryGetValue(pid, out imageFileName);
-
-            if (_exeByPid.TryGetValue(pid, out string cached) &&
-                (cached == null || string.IsNullOrEmpty(imageFileName) ||
-                 cached.EndsWith(imageFileName, StringComparison.OrdinalIgnoreCase)))
-                return cached;
-
-            string path = SystemInfo.QueryProcessImageFileName(pid);
-            _exeByPid[pid] = path;
-            return path;
+            return ProcessPathCache.Resolve(pid, imageFileName);
         }
     }
 }

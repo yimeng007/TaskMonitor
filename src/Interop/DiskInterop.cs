@@ -125,5 +125,19 @@ namespace task_monitor
             uint nOutBufferSize,
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
+
+        // 指针版：SCSI_PASS_THROUGH_DIRECT 这类「带内嵌指针的结构」只能用指针传
+        // （byte[] 重载会做额外拷贝，结构里的 DataBuffer 指针会失效）。2026-11-24 加。
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
     }
 }

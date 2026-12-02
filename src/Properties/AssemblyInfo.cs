@@ -11,6 +11,8 @@ using System.Windows;
 // 将 ComVisible 设置为 false 会使此程序集中的类型
 //对 COM 组件不可见。如果需要从 COM 访问此程序集中的类型
 //请将此类型的 ComVisible 特性设置为 true。
+[assembly: AssemblyCompany("")]   // 公司留空：属性页不显示公司，只显示版权
+
 [assembly: ComVisible(false)]
 
 //若要开始生成可本地化的应用程序，请设置

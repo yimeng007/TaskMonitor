@@ -19,7 +19,7 @@ namespace task_monitor
         private const int MaxRebuildDelayMs = 30000;
         // 退出时等采样线程收尾的上限。1000ms → 250ms：线程末尾自己会清 SRUM，
         // 等满一秒只是把退出拖长（2026-11-21 与 18.2 的"快速关闭"口径对齐）。
-        private const int StopJoinMs = 250;
+        private const int StopJoinMs = 120;   // 实测 120 比 60 更快：60 时两条线程都等到超时（2026-11-25）
 
         private readonly object _lifecycleSync = new object();
         private readonly object _samplerSync = new object();
@@ -73,6 +73,17 @@ namespace task_monitor
             }
         }
 
+        /// <summary>极速停止：只发信号，不等线程（关机/注销路径用）。</summary>
+        public void StopFast()
+        {
+            lock (_lifecycleSync)
+            {
+                _stopping = true;
+                _thread = null;
+            }
+            try { _wake.Set(); } catch { }
+        }
+
         public void Stop()
         {
             Thread thread;
@@ -97,6 +108,8 @@ namespace task_monitor
         public void SetSampleInterval(int ms)
         {
             _sampleIntervalMs = Math.Max(MinSampleIntervalMs, Math.Min(MaxSampleIntervalMs, ms));
+            var s = _sampler;
+            if (s != null) s.SampleIntervalMs = _sampleIntervalMs;   // 让代理采样跟着一起变
             _wake.Set();
         }
 
@@ -189,6 +202,21 @@ namespace task_monitor
             lock (_samplerSync)
             {
                 _sampler?.RequestWifiDetails();
+            }
+        }
+
+        /// <summary>
+        /// 2026-11-29（要求三态跟紧响应）：网络详情页**打开的那一下就催一次探测**。
+        ///
+        /// <para>原因：公网 IP 平时 10 分钟才查一次、公网延迟也有自己的节拍，首开时这些值可能还是
+        /// "未知"，三态行就会先显示"网关不通"再跳到"在线"，看起来像卡了一下。
+        /// 这里只是把"下一次查询"拉到现在（不改任何节奏常量），配合三态行的"检测中"过渡态即可。</para>
+        /// </summary>
+        public void RequestNetworkRefresh(string source = "打开网络面板")
+        {
+            lock (_samplerSync)
+            {
+                _sampler?.RequestImmediateRefresh(source);
             }
         }
 

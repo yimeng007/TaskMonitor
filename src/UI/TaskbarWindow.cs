@@ -59,7 +59,7 @@ namespace task_monitor
         // bottom row moves to the next cell, leaving an intentional alignment hole.
         // ComputeLayout derives drawing, hit-testing and popup anchors from the same geometry.
         private const float ITEM_GAP = 0f;                 // groups sit flush against each other
-        // 四组同宽（2026-11-16 用户要求）：网络那组原本是 96（要容下「↑ 3.1 KB/s」），
+        // 四组同宽（2026-11-16 要求）：网络那组原本是 96（要容下「↑ 3.1 KB/s」），
         // 结果三列里它比别的宽 26 DIP，看着像一列没对齐。改成与其它三组一致后，
         // 竖排/横排里所有列宽都相等；数值特别长时靠缩小该格字号/省略处理（见 Draw 的网络格）。
         private static readonly float[] GroupWidths = { 70f, 70f, 70f, 86f }; // 四组同宽 (DIPs at 96 DPI)
@@ -470,6 +470,8 @@ namespace task_monitor
         private static int _bandShrinkStreak;
         /// <summary>上一次真正落盘的覆盖层 x（-1 = 还没摆过）；用于发现"单拍跳一个身位"的逃逸。</summary>
         private static int _lastPlacedX = -1;
+        // 2026-11-28：上一次判定位守卫用的任务栏宽度 —— 分辨率/缩放变化时用它识别"该跟"而不是"被改写"。
+        private static int _guardBarW;
         /// <summary>连续逃逸次数；≥2 时停止跟随（见 pos-runaway）。</summary>
         private static int _posRunawayStreak;
         /// <summary>任务按钮带至少要留的宽度。低于它说明带宽被外部程序改过（如 StartAllBack），
@@ -483,7 +485,7 @@ namespace task_monitor
         // 全屏时隐藏的专用快速探测（只挂着播放/游戏这类「整屏切换」要跟得紧的场景）。
         // 原来它挂在 1000ms 的采样 tick 上：进入全屏后要等下一拍（0~1000ms）再叠加
         // 「连续两拍确认」，实测拖 1~2 秒才隐藏、退出全屏也要等一拍才回来（2026-11-11
-        // 用户报「没有跟上、滞后拖退」）。改成独立 120ms 定时器后：隐藏 ≈240ms，
+        // 实测报「没有跟上、滞后拖退」）。改成独立 120ms 定时器后：隐藏 ≈240ms，
         // 恢复 ≤120ms。开销可以忽略——一次探测只是 5 次 WindowFromPoint + 一次属性查询。
         private const uint TIMER_ID_FULLSCREEN = 5;
         private const uint FULLSCREEN_POLL_MS = 120;
@@ -1155,7 +1157,7 @@ namespace task_monitor
             // 改成 3 秒；一旦超时就记住，本次进程后续重建不再重复探测（直接走 Win11 锚点）。
             if (_familyProbeTimedOut)
             {
-                Logger.Debug("任务栏族探测已超时过——本次进程直接用 Win11 锚点（不再重探）");
+                Logger.Debug(Logger.LogChannel.Taskbar, "任务栏族探测已超时过——本次进程直接用 Win11 锚点（不再重探）");
             }
             else if (!IsWindows11Taskbar(taskbar))
             {
@@ -1633,7 +1635,7 @@ namespace task_monitor
             // Classical only: the 100ms band re-dock poll (explorer re-expands the band
             // as windows open/close — see TIMER_ID_POS).
             // 位置跟随定时器对所有任务栏族都启用（原来只有 classic）。
-            // 2026-11-14 用户报「慢半拍」：Win11 上位置只随采样间隔（默认 1 秒）更新，
+            // 2026-11-14 报「慢半拍」：Win11 上位置只随采样间隔（默认 1 秒）更新，
             // 任务栏改位置/对齐后图标早已重排完，覆盖层还要等最多 1 秒才跟上。
             // 100ms = 10Hz，与经典族原本的轮询同频；RepositionOverlay 每拍只读 1~3 个窗口矩形，
             // 且位置没变时不会 MoveWindow，开销可忽略。
@@ -2070,7 +2072,7 @@ namespace task_monitor
 
             // 竖排曲线：横跨**整个块**，而不是只画数值那半格 —— 100% 采样必须顶到块的上沿，
             // 和横排条带铺满自己的格子一样（只画半格那版，曲线到块的中线就停了，
-            // 用户报「CPU 没铺满顶」）。标签/数值随后绘制，所以仍然压在最上面。
+            // 实测报「CPU 没铺满顶」）。标签/数值随后绘制，所以仍然压在最上面。
             int slot = layout.SlotAt(pos);
             if (s.Owner._overlayUsageGraph && slot >= 0 && slot <= 3
                 && !(slot == 3 && layout.TempPos >= 0)   // 温度 mode: the history IS a temperature
@@ -2886,7 +2888,7 @@ namespace task_monitor
                     s.Owner._compactLayout, s.Owner._itemOrder, out newWidth, out newHeight);
             }
             if (newWidth == s.PhysicalWidth && newHeight == s.PhysicalHeight) return;
-            Logger.Debug($"采样布局变化——覆盖层重设 {s.PhysicalWidth}x{s.PhysicalHeight}→{newWidth}x{newHeight}px");
+            Logger.Debug(Logger.LogChannel.Taskbar, $"采样布局变化——覆盖层重设 {s.PhysicalWidth}x{s.PhysicalHeight}→{newWidth}x{newHeight}px");
 
             // Every metric off: collapse to a 0-sized stub. DXGI can't resize to 0, so
             // the old buffers stay until a metric comes back; Draw no-ops meanwhile.
@@ -3009,7 +3011,7 @@ namespace task_monitor
         // CalcPositionVertical，返回值一变就移动窗口。
         //
         // 历史：2026-11-10 之前这里复用了横排的三档锚点（开关关 → 托盘端，开 → 角落或开始按钮上方），
-        // 结果把整列停在图标旁边 —— 用户报「位置不对」。之后改成「一律顶端」，
+        // 结果把整列停在图标旁边 —— 实测报「位置不对」。之后改成「一律顶端」，
         // 解决了中段的问题，但任务栏靠上对齐时会**压住**开始按钮。
         // Widgets 在竖排没有预留空间。
         //
@@ -4117,9 +4119,9 @@ namespace task_monitor
                     ? $"悬浮模式：detail 窗口侵占悬浮口 ({s.FloatX},{s.FloatY})——自动让位到 ({x},{y})"
                     : $"悬浮模式：detail 窗口已关闭/取消固定或让开——悬浮窗归位 ({s.FloatX},{s.FloatY})→({x},{y})");
             else if (dockedRest)
-                Logger.Debug($"悬浮模式：贴边隐藏收起位置重算 ({s.FloatX},{s.FloatY})→({x},{y})");
+                Logger.Debug(Logger.LogChannel.Taskbar, $"悬浮模式：贴边隐藏收起位置重算 ({s.FloatX},{s.FloatY})→({x},{y})");
             else
-                Logger.Debug($"悬浮模式：窗口越界 ({s.FloatX},{s.FloatY})→({x},{y})，拉回工作区{(force ? "（强制）" : "")}");
+                Logger.Debug(Logger.LogChannel.Taskbar, $"悬浮模式：窗口越界 ({s.FloatX},{s.FloatY})→({x},{y})，拉回工作区{(force ? "（强制）" : "")}");
             s.FloatAvoiding = dodged;
             s.FloatX = x;
             s.FloatY = y;
@@ -4214,7 +4216,7 @@ namespace task_monitor
             // resize and re-dock (ReconfigureOrientation), never just move: the horizontal
             // grid is ~200 DIP wide and would swamp a 48-DIP side bar. The classical family
             // 同样在 100ms TIMER_ID_POS 上被复查——2026-11-14 起 Win11 族也有这个定时器
-            // （原来只随采样拍，用户报「慢半拍」）。A zero-sized rect (mid-restart/mid-layout) is NOT an
+            // （原来只随采样拍，实测报「慢半拍」）。A zero-sized rect (mid-restart/mid-layout) is NOT an
             // orientation: the aspect is only read off a real rect.
             bool verticalNow = taskbarRect.right > taskbarRect.left && taskbarRect.bottom > taskbarRect.top
                 && (taskbarRect.right - taskbarRect.left) < (taskbarRect.bottom - taskbarRect.top);
@@ -4256,7 +4258,7 @@ namespace task_monitor
                     DumpGeometryIfChanged(hwnd, s, taskbarRect);
                     return;
                 }
-                Logger.Debug($"重定位（竖直锚点{(force ? "，强制" : "")}）：({s.LastPlaceX},{s.LastPlaceY})→({xRelV},{yRel})，尺寸={s.PhysicalWidth}x{s.PhysicalHeight}");
+                Logger.Debug(Logger.LogChannel.Taskbar, $"重定位（竖直锚点{(force ? "，强制" : "")}）：({s.LastPlaceX},{s.LastPlaceY})→({xRelV},{yRel})，尺寸={s.PhysicalWidth}x{s.PhysicalHeight}");
                 s.LastPlaceX = xRelV;
                 s.LastPlaceY = yRel;
                 WindowInterop.MoveWindow(hwnd, xRelV, yRel, s.PhysicalWidth, s.PhysicalHeight, true);
@@ -4307,8 +4309,8 @@ namespace task_monitor
             }
             // 跟紧，不迟滞：居中任务栏增减图标会让 Start 平移半个图标（≈22px），
             // 曾经试过「连续 2 拍稳定才移动」来压这个抖动，实测体验更差（慢一拍），
-            // 与本程序「轻、快、跟手」的定位冲突，已回退（2026-11-12 用户实测反馈）。
-            Logger.Debug($"重定位（Win11 锚点{(force ? "，强制" : "")}）：xRel {s.LastPlaceX}→{xRel}，y {s.LastPlaceY}→{bandY}，尺寸={s.PhysicalWidth}x{s.PhysicalHeight}");
+            // 与本程序「轻、快、跟手」的定位冲突，已回退（2026-11-12 实测反馈）。
+            Logger.Debug(Logger.LogChannel.Taskbar, $"重定位（Win11 锚点{(force ? "，强制" : "")}）：xRel {s.LastPlaceX}→{xRel}，y {s.LastPlaceY}→{bandY}，尺寸={s.PhysicalWidth}x{s.PhysicalHeight}");
             // 锚点输入快照：位置一变就记录它依据的原始矩形。没有这一行，"xRel 887→865→887"
             // 这种 22px 级抖动只能靠猜是谁在动（Start 按钮 / 托盘 / 对齐方式 / Widgets 预留）。
             LogAnchorInputs(s.TaskbarHwnd, taskbarRect, s.Owner._onLeft, s.Owner._snapToStart);
@@ -4349,7 +4351,7 @@ namespace task_monitor
               .Append("，Widgets=").Append(IsWidgetsButtonShown())
               .Append("，onLeft=").Append(onLeft)
               .Append("，snapStart=").Append(snapToStart);
-            Logger.Debug(sb.ToString());
+            Logger.Debug(Logger.LogChannel.Taskbar, sb.ToString());
         }
 
         private static void DumpGeometryIfChanged(IntPtr hwnd, RenderState s, WindowInterop.RECT taskbarRect)
@@ -4560,8 +4562,9 @@ namespace task_monitor
                     msg += "——覆盖层超出显示器边界，部分内容不可见";
                 }
             }
+            // 几何明细归 taskbar 频道；只有"被裁"（clipped）是真问题，留在主日志当 WARN。
             if (clipped) Logger.Warn(msg);
-            else Logger.Info(msg);
+            else Logger.Info(Logger.LogChannel.Taskbar, msg);
         }
 
         // --------------------------------------------------------------------
@@ -4573,6 +4576,16 @@ namespace task_monitor
         // 「开」→ 由任务栏位置决定（贴近开始按钮，或贴近系统托盘）。
         // 所有坐标都相对 ReBar 的客户区，所以上/下/左/右停靠都不需要自己算边缘。
         // --------------------------------------------------------------------
+        /// <summary>
+        /// 搬完窗口立刻重绘一帧。2026-11-28（VM 改分辨率反馈）：只靠采样 tick（1 秒）重绘，
+        /// 旧位置会留一块白色残影直到下一拍——这里是"搬走就擦干净"。
+        /// </summary>
+        private static void RepaintNow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !WindowInterop.IsWindow(hwnd)) return;
+            WindowInterop.RedrawNow(hwnd);
+        }
+
         private static void ClassicalReposition(IntPtr hwnd, RenderState s, bool force)
         {
             // A forced re-dock (our size/DPI/settings changed) first UNDOES our own
@@ -4635,7 +4648,31 @@ namespace task_monitor
                         Logger.WarnOnce("band-move-timeout", "任务按钮带移动超时（explorer 无响应/卡死）——本轮经典重定位跳过");
                         return;
                     }
-                    x = s.MinSpace + bandW - s.PhysicalWidth + 2;   // TrafficMonitor's +2px nudge toward the tray
+                    // 2026-11-28（VM Win10 反馈）：原来 x 取"收缩后的按钮带右缘 +2"，
+                    // 在按钮少的机器上覆盖层离托盘还有一大截，看着像"跑到中间/左边"。
+                    // 现在优先**贴托盘**：托盘（TrayNotifyWnd）左边界往左退自身宽度。
+                    // 托盘可能挂在 Shell_TrayWnd 下（而不是本族嵌入的 ReBar 下），三级兜底：
+                    //   ① TableHwnd 直接找 → ② Shell_TrayWnd 里找 → ③ 老写法（贴按钮带右缘）
+                    int trayLeft = -1;
+                    string trayHow = "none";
+                    IntPtr trayWnd = WindowInterop.FindWindowExW(s.TaskbarHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+                    if (trayWnd != IntPtr.Zero) trayHow = "taskbar";
+                    if (trayWnd == IntPtr.Zero)
+                    {
+                        IntPtr shell = WindowInterop.FindWindowW("Shell_TrayWnd", null);
+                        if (shell != IntPtr.Zero)
+                        {
+                            trayWnd = WindowInterop.FindWindowExW(shell, IntPtr.Zero, "TrayNotifyWnd", null);
+                            if (trayWnd != IntPtr.Zero) trayHow = "shell";
+                        }
+                    }
+                    if (trayWnd != IntPtr.Zero && TryGetWindowRectGuarded(trayWnd, 300, out var rcTray)
+                        && rcTray.left > rcBar.left)
+                        trayLeft = rcTray.left;
+                    x = trayLeft > 0
+                        ? trayLeft - s.PhysicalWidth - 2
+                        : s.MinSpace + bandW - s.PhysicalWidth + 2;   // 老写法：贴按钮带右缘
+                    Logger.Debug(Logger.LogChannel.Taskbar, $"经典锚点：tray={trayHow} trayLeft={trayLeft} barLeft={rcBar.left} x={x}");
                 }
                 else
                 {
@@ -4659,6 +4696,21 @@ namespace task_monitor
                 if (x > maxX) x = maxX;
                 if (y + s.PhysicalHeight > barH) y = Math.Max(0, barH - s.PhysicalHeight);
 
+                // 2026-11-28（VM 改分辨率实测）：改分辨率后 x 会从 112 跳到 1068，被下面的
+                // "单拍跳动"保险判成"外部程序改写布局"→ 直接停手，覆盖层就留在旧位置，
+                // 于是压住左侧开始/设置那一排图标。分辨率/任务栏尺寸变更是**我们该跟的**，
+                // 不是外部改写：先把守卫清零，本帧当作新基准。
+                if (_guardBarW != barW)
+                {
+                    if (_guardBarW != 0)
+                    {
+                        _posRunawayStreak = 0;
+                        _lastPlacedX = -1;
+                        Logger.Debug(Logger.LogChannel.Taskbar, $"按钮带宽度变化 {_guardBarW}→{barW}px——重置位置守卫（分辨率/缩放/任务按钮增减都会这样）");
+                    }
+                    _guardBarW = barW;
+                }
+
                 if (_lastPlacedX >= 0 && Math.Abs(x - _lastPlacedX) > s.PhysicalWidth && !force)
                 {
                     if (++_posRunawayStreak >= 2)
@@ -4673,7 +4725,8 @@ namespace task_monitor
                 _lastPlacedX = x;
 
                 WindowInterop.MoveWindow(hwnd, x, y, s.PhysicalWidth, s.PhysicalHeight, true);
-                Logger.Debug($"经典重定位{(force ? "（强制）" : "")}：任务按钮带 {bandW}→{Math.Max(0, bandW - s.PhysicalWidth)}px，覆盖层 ({x},{y}) {s.PhysicalWidth}x{s.PhysicalHeight}");
+                RepaintNow(hwnd);   // 立刻擦掉旧位置的残影，不等采样 tick
+                Logger.Debug(Logger.LogChannel.Taskbar, $"经典重定位{(force ? "（强制）" : "")}：任务按钮带 {bandW}→{Math.Max(0, bandW - s.PhysicalWidth)}px，覆盖层 ({x},{y}) {s.PhysicalWidth}x{s.PhysicalHeight}");
             }
             else
             {
@@ -4722,7 +4775,8 @@ namespace task_monitor
                 CrashTrace.NoteStep("经典重定位:移本窗(竖)");
                 int x = Math.Max(DpiScaleInt(2, s.Dpi), (rcMin.right - rcMin.left - s.PhysicalWidth) / 2);
                 WindowInterop.MoveWindow(hwnd, x, y, s.PhysicalWidth, s.PhysicalHeight, true);
-                Logger.Debug($"经典重定位（竖直{(force ? "，强制" : "")}）：任务按钮带 {bandH}→{Math.Max(0, bandH - s.PhysicalHeight)}px，覆盖层 ({x},{y}) {s.PhysicalWidth}x{s.PhysicalHeight}");
+                RepaintNow(hwnd);
+                Logger.Debug(Logger.LogChannel.Taskbar, $"经典重定位（竖直{(force ? "，强制" : "")}）：任务按钮带 {bandH}→{Math.Max(0, bandH - s.PhysicalHeight)}px，覆盖层 ({x},{y}) {s.PhysicalWidth}x{s.PhysicalHeight}");
             }
         }
 
@@ -4967,7 +5021,7 @@ namespace task_monitor
         private static void RestoreMinWindow(RenderState s)
         {
             if (!s.MinOriValid || s.MinHwnd == IntPtr.Zero || !WindowInterop.IsWindow(s.MinHwnd)) return;
-            Logger.Debug($"恢复任务按钮带原始尺寸 {s.MinOriRect.right - s.MinOriRect.left}x{s.MinOriRect.bottom - s.MinOriRect.top}（{(s.Vertical ? "竖直" : "水平")}轴）");
+            Logger.Debug(Logger.LogChannel.Taskbar, $"恢复任务按钮带原始尺寸 {s.MinOriRect.right - s.MinOriRect.left}x{s.MinOriRect.bottom - s.MinOriRect.top}（{(s.Vertical ? "竖直" : "水平")}轴）");
             // Via the worker like every band move (gotchas §43) — a dying explorer just
             // costs the 500ms timeout, and the band stays shrunk until explorer's own
             // next layout pass re-expands it.
@@ -5385,7 +5439,7 @@ namespace task_monitor
                             s.Owner._floatingX = s.FloatX;
                             s.Owner._floatingY = s.FloatY;
                             s.Owner._floatingHomeValid = true;
-                            Logger.Debug($"悬浮模式：拖动到 ({s.FloatX},{s.FloatY})");
+                            Logger.Debug(Logger.LogChannel.Taskbar, $"悬浮模式：拖动到 ({s.FloatX},{s.FloatY})");
                             s.Owner.FloatingPositionChanged?.Invoke(s.FloatX, s.FloatY);
                             // 贴边隐藏: a drop within EdgeSnapDip of an eligible work-area edge
                             // docks the widget there — it slides out leaving the strip; any other
@@ -5741,6 +5795,18 @@ namespace task_monitor
                             new Action(() => System.Windows.Application.Current.Shutdown()));
                         return IntPtr.Zero;
                     }
+                    // 测试钩子（2026-11-25）：fast-exit.sentinel 走「关机/注销」的极速路径，
+                    // 用于不真的注销也能验证那条链路。
+                    if (ConsumeFastExitSentinel())
+                    {
+                        Logger.Info("检测到 fast-exit.sentinel——测试极速退出路径");
+                        System.Windows.Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            (System.Windows.Application.Current as App)?.FastShutdownForTest();
+                            System.Windows.Application.Current.Shutdown();
+                        }));
+                        return IntPtr.Zero;
+                    }
 
                     var s = StateOf(hwnd);
                     if (s != null)
@@ -5851,7 +5917,7 @@ namespace task_monitor
 
             case WindowInterop.WM_DESTROY:
                 {
-                    Logger.Debug("WM_DESTROY——覆盖层销毁，拆除并退出消息循环");
+                    Logger.Debug(Logger.LogChannel.Taskbar, "WM_DESTROY——覆盖层销毁，拆除并退出消息循环");
                     TeardownOverlay(hwnd);
                     WindowInterop.PostQuitMessage(0);
                     return IntPtr.Zero;
@@ -5868,7 +5934,7 @@ namespace task_monitor
                     // NtUserGetMessage). Run the SAME bounded teardown + post the quit;
                     // TeardownOverlay is once-guarded, so the normal WM_DESTROY →
                     // WM_NCDESTROY pair stays idempotent.
-                    Logger.Debug("WM_NCDESTROY（无 WM_DESTROY 先行）——覆盖层已死，拆除并退出消息循环");
+                    Logger.Debug(Logger.LogChannel.Taskbar, "WM_NCDESTROY（无 WM_DESTROY 先行）——覆盖层已死，拆除并退出消息循环");
                     TeardownOverlay(hwnd);
                     WindowInterop.PostQuitMessage(0);
                     return WindowInterop.DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -5938,6 +6004,26 @@ namespace task_monitor
 
         private static string SentinelPath => System.IO.Path.Combine(
             System.AppDomain.CurrentDomain.BaseDirectory, ShutdownSentinelName);
+        private const string FastExitSentinelName = "fast-exit.sentinel";
+
+        private static string FastExitSentinelPath => System.IO.Path.Combine(
+            System.AppDomain.CurrentDomain.BaseDirectory, FastExitSentinelName);
+
+        /// <summary>测试用：模拟「关机 / 注销」的极速退出（不真的注销）。</summary>
+        private static bool ConsumeFastExitSentinel()
+        {
+            try
+            {
+                if (System.IO.File.Exists(FastExitSentinelPath))
+                {
+                    System.IO.File.Delete(FastExitSentinelPath);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
 
         // Returns true (and deletes the sentinel) if a "shutdown.sentinel" file sits next to
         // the exe. A non-elevated build step writes it, this 1s tick notices it within ~1s
