@@ -2,7 +2,7 @@
 
 > **个人修改版 · 非上游发布** — 基于 [linesoft2/TaskMonitor](https://github.com/linesoft2/TaskMonitor) `v2026.11.7.1`（作者 **双霖 (LineSoft)**，Apache-2.0）
 >
-> **当前版本 `2026.11.29.2`**　｜　**[⬇ 下载安装包](https://github.com/yimeng007/TaskMonitor/releases)**　｜　Windows 10（1607+）/ 11，免安装
+> **当前版本 `2026.11.29.2`**　｜　**[⬇ 下载安装包](https://github.com/yimeng007/TaskMonitor/releases/latest)**　｜　Windows 10（1607+）/ 11，免安装
 >
 > **系统要求：Windows 10（1607+）/ Windows 11，64 位。** Windows 7 / 8 / 8.1 不支持 —— 覆盖层依赖 DirectComposition 与 Win10 的 DWM 接口。
 >
