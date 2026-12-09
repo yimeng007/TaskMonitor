@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -63,9 +68,9 @@ namespace task_monitor
         /// <summary>B14：关掉 PDH 查询并释放非托管缓冲（原来只开不关）。</summary>
         public void Release()
         {
-            try { if (_query != IntPtr.Zero) SystemInfo.PdhCloseQuery(_query); } catch { }
+            try { if (_query != IntPtr.Zero) SystemInfo.PdhCloseQuery(_query); } catch { /* 退出清理，单步失败无副作用 */ }
             _query = IntPtr.Zero;
-            try { if (_buf != IntPtr.Zero) Marshal.FreeHGlobal(_buf); } catch { }
+            try { if (_buf != IntPtr.Zero) Marshal.FreeHGlobal(_buf); } catch { /* 退出清理，单步失败无副作用 */ }
             _buf = IntPtr.Zero;
             _bufSize = 0;
         }

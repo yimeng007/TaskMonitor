@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -86,8 +91,17 @@ namespace task_monitor
 
         private static int CountTcpAll()
         {
-            int total = CountTcp(AF_INET) + CountTcp(AF_INET6);
-            return total < 0 ? -1 : total;
+            // 两个族分别取：CountTcp 失败返回 -1（而不是 0），
+            // 这样界面能区分「读不到」(`—`) 与「真的 0 条」。
+            // 但**不能「任一失败就整体 -1」**：无 IPv6 的机器上 v6 查询会失败，
+            // 那样会把 v4 的正常数字也丢掉。规则是「哪个族能读就用哪个」，
+            // 两族都失败才算整体失败。
+            int v4 = CountTcp(AF_INET);
+            int v6 = CountTcp(AF_INET6);
+            if (v4 < 0 && v6 < 0) return -1;      // 两族都失败 → 真的读不到
+            if (v4 < 0) return v6;                // 只有 v6 可读（无 IPv4 的极端）
+            if (v6 < 0) return v4;                // 只有 v4 可读（无 IPv6 的机器，常见）
+            return v4 + v6;
         }
 
         private static int CountTcp(uint family)
@@ -96,16 +110,17 @@ namespace task_monitor
             {
                 int size = 0;
                 GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0);
-                if (size <= 0) return 0;
+                if (size <= 0) return -1;                // 失败：拿不到所需缓冲区大小
                 IntPtr buf = Marshal.AllocHGlobal(size);
                 try
                 {
-                    if (GetExtendedTcpTable(buf, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0) != 0) return 0;
+                    if (GetExtendedTcpTable(buf, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0) != 0)
+                        return -1;                       // 失败：真正的调用没成功
                     return Marshal.ReadInt32(buf);       // 首字段就是 dwNumEntries
                 }
                 finally { Marshal.FreeHGlobal(buf); }
             }
-            catch { return 0; }
+            catch { return -1; }                         // 失败：分配/封送异常
         }
 
         // ---------- 网关 / DNS（WMI，缓存 5 分钟）----------
@@ -121,7 +136,7 @@ namespace task_monitor
             if ((DateTime.UtcNow - _netCfgAt).TotalSeconds > 300)
             {
                 _netCfgAt = DateTime.UtcNow;
-                // B4（2026-11-30 评审）：原来只在"值为空"时才写，换网后永远停在旧网关。
+                // 原来只在"值为空"时才写，换网后永远停在旧网关。
                 // 改为：每轮用局部变量重新取，取到就覆盖；WMI 失败则沿用上一轮的值。
                 string gw = "", dnsServers = "";
                 try

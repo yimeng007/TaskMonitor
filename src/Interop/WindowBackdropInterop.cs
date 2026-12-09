@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 
@@ -98,16 +103,16 @@ namespace task_monitor
         [DllImport("user32.dll", SetLastError = true)]
         private static extern int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw);
 
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int width, int height);
 
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
 
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         private static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
 
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         private static extern bool DeleteObject(IntPtr obj);
 
         private const int RGN_AND = 1;

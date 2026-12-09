@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -120,7 +125,9 @@ namespace task_monitor
             if (w <= 0 || h <= 0) return;
 
             // 主题变了就重上色（2026-11-24）：模板里的控件 Loaded 时机不确定，
-            // 只在加载时判一次会出现"切了主题条还是旧配色"。
+            // **只在加载时判一次**会出现"切了主题条还是旧配色" —— 所以这里每次绘制都判。
+            // （OnLoadedThemeColors 上方的说明写着「加载时判断一次就够」，
+            //  与本处相反；以本处为准 —— 每次绘制判断才是实际生效的做法。）
             bool darkNow2 = ThemeProbe.IsDark();
             if (darkNow2 != _lastDark)
             {
@@ -221,6 +228,19 @@ namespace task_monitor
         }
 
 
+        /// <summary>
+        /// 按主题设置组成条配色。**这是颜色的唯一真相源** —— OnRender 在主题变化时会
+        /// 调本方法重置，详情页 ApplyCompositionTheme 里设的同名值会被它覆盖，
+        /// 两处必须一致（2026-12-09 踩过：只改详情页那处无效）。
+        ///
+        /// 三段的语义分工（2026-12-09 定）：
+        ///   使用中 = 蓝色（活跃内存，主色）
+        ///   已修改 = #E8A33D 暖琥珀（待落盘的脏页；原来是 #C77700/#F7B500，太饱和，
+        ///            8% 的量就抢过 48% 的主色，换成明度高、饱和度低的琥珀）
+        ///   备用   = 中性灰（预读的缓存页，随时可丢弃 —— 不是活跃内存。
+        ///            原来用同色系透明蓝，看着像一条蓝的深浅变化，改灰才分得开。
+        ///            上游 0x1A 更是几乎不可见，备用 15GB 整段消失，会被误读成「已用 94%」）
+        /// </summary>
         public void ApplyThemeColors(bool dark)
         {
             LabelOnFillBrush = Brushes.White;
@@ -231,18 +251,16 @@ namespace task_monitor
             if (dark)
             {
                 InUseColor = Color.FromArgb(0xFF, 0x4C, 0xC2, 0xFF);
-                // 已修改用暖橙：原来给的是浅蓝，和「使用中」几乎同色（2026-12-03 指出看不出）
-                ModifiedColor = Color.FromArgb(0xFF, 0xF7, 0xB5, 0x00);
-                StandbyColor = Color.FromArgb(0x55, 0x4C, 0xC2, 0xFF);
+                ModifiedColor = Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3D);
+                StandbyColor = Color.FromArgb(0xFF, 0x5A, 0x5A, 0x5A);
                 TrackColor = Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF);
                 FrameColor = Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF);
             }
             else
             {
                 InUseColor = Color.FromArgb(0xFF, 0x0F, 0x6C, 0xBD);
-                // 浅色下用深琥珀（原来 #3A96DD 与使用中同为蓝，分不出来）
-                ModifiedColor = Color.FromArgb(0xFF, 0xC7, 0x77, 0x00);
-                StandbyColor = Color.FromArgb(0x1A, 0x0F, 0x6C, 0xBD);
+                ModifiedColor = Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3D);
+                StandbyColor = Color.FromArgb(0xFF, 0xD8, 0xD8, 0xD8);
                 TrackColor = Color.FromArgb(0x14, 0x00, 0x00, 0x00);
                 FrameColor = Color.FromArgb(0x22, 0x00, 0x00, 0x00);
             }

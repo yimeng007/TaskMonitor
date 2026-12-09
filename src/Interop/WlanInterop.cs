@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -77,7 +82,7 @@ namespace task_monitor
         //   之后是 WLAN_SECURITY_ATTRIBUTES（@0x24C 起 16 字节）。
         //   2026-12-01 实测（手机热点 35cm，Windows 报 93% / 1201Mbps）：
         //     0x240=93、0x244=1201000、0x248=1201000 → 确认结构里**没有** WLAN_RATE_SET。
-        //   历史教训：b6v38 误以为漏了 256 字节速率表、把偏移 +0x100，反而读错（显示 2147Gbps/25%）。
+        //   历史教训：曾误以为漏了 256 字节速率表、把偏移 +0x100，反而读错（显示 2147Gbps/25%）。
         private const int Off_IsState = 0x00;
         private const int Off_SsidLength = 0x208;
         private const int Off_Ssid = 0x20C;

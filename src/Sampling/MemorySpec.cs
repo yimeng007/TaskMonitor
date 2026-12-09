@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Management;
@@ -101,7 +106,7 @@ namespace task_monitor
                     }
                 }
             }
-            catch { }
+            catch { /* 预热失败，首次使用时再加载 */ }
 
             if (caps.Count == 0) return;    // 虚拟机常见：读不到 → 整段不显示
 

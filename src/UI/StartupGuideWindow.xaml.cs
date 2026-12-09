@@ -1,3 +1,9 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
+using System;
 using System.Windows;
 
 namespace task_monitor
@@ -35,6 +41,38 @@ namespace task_monitor
             : TrayOption.IsChecked == true ? 2
             : StartOption.IsChecked == true ? 1 : 0;
 
+        /// <summary>
+        /// 屏幕外先把界面完整渲染一遍，再立刻关掉。只为让 RadioButton 的模板、
+        /// Canvas 里的 Border、字体符号提前实例化 —— 首次运行时用户会看到
+        /// "上半部分有了、中间两张卡片是空的，等几秒才出来"，就是这个开销。
+        /// 调用一次（首次启动显示向导之前），窗口本身不参与任何结果。
+        /// </summary>
+        public static void PrewarmOnce(bool snapToStartSupported, bool taskbarCentered, bool taskbarVertical)
+        {
+            try
+            {
+                var probe = new StartupGuideWindow(snapToStartSupported, taskbarCentered, taskbarVertical)
+                {
+                    ShowActivated = false,
+                    ShowInTaskbar = false,
+                    WindowStartupLocation = WindowStartupLocation.Manual,
+                    Left = -20000,
+                    Top = -20000,
+                    Width = 720,
+                    Height = 560,
+                };
+                probe.Show();
+                // 走完一次完整的 量 → 排 → 渲染，模板与资源就进了 App 级缓存。
+                probe.UpdateLayout();
+                probe.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
+                probe.Close();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("向导预渲染失败（跳过，仅首次显示略慢）", ex);
+            }
+        }
+
         public StartupGuideWindow(bool snapToStartSupported, bool taskbarCentered, bool taskbarVertical)
         {
             InitializeComponent();
@@ -48,7 +86,7 @@ namespace task_monitor
             // 这种场景统一默认开：用户要关就自己取消，勾选状态从此刻起以他自己的操作为准。
             AutoStartCheck.IsChecked = true;
 
-            // 压缩包临时目录里跑（程序落在 %TEMP%ðzip$Temp\…）：注册会被拒，
+            // 压缩包临时目录里跑（程序落在 %TEMP%\zip$Temp\…）：注册会被拒，
             // 与其让用户勾了没效果，不如直接置灰并说明。
             if (StartupTask.IsRunningFromTransientLocation())
             {
@@ -104,7 +142,7 @@ namespace task_monitor
             PrimaryButton.Content = "完成";
             // 靠左对齐的水平任务栏只有一张卡：要求用户点一下（否则下面那条提示永远不会被读到）。
             // 但**只在「还没点过」时**这样处理 —— 以前每次进这一页都无条件清空，
-            // 用户点上一步再回来就得重新点一遍（2026-11-16 反馈的「前后逻辑」问题）。
+            // 用户点上一步再回来就得重新点一遍（2026-11-16 实测的「前后逻辑」问题）。
             if (!_taskbarCentered && !_taskbarVertical && TrayOnlyOption.IsChecked != true)
             {
                 SwitchTaskbarHint.IsOpen = false;

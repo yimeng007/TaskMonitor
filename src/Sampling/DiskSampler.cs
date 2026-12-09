@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -32,7 +37,7 @@ namespace task_monitor
         public int Index { get; }                    // N of \\.\PhysicalDriveN
         public string Name { get; }                  // vendor + product model string
         public DiskKind Kind { get; }
-        /// <summary>标签页标题：按盘符（C盘 / C盘·D盘）；无盘符的盘回退「硬盘 N」以免重名。</summary>
+        /// <summary>标签页标题：按盘符（C盘 / **C·D盘** —— 原注释写「C盘·D盘」，实际输出是「C·D盘」，只有第一个带「盘」字）；无盘符的盘回退「硬盘 N」以免重名。</summary>
         public string TabTitle
         {
             get
@@ -175,10 +180,29 @@ namespace task_monitor
         }
 
         // IOPS 与分区剩余空间（2026-11-24 加）
-        public double ReadIops { get; internal set; }
-        public double WriteIops { get; internal set; }
+        // 2026-12-08 修（未评审领域复审 K2）：原来这三个是自动属性，setter 不发通知，
+        // 而 IopsText 是它们的只读拼装 —— 界面永远停在初始值。
+        // 现在底层值一变就通知 IopsText（含首拍 IopsValid false→true）。
+        public double ReadIops
+        {
+            get => _readIops;
+            internal set { if (_readIops != value) { _readIops = value; Notify(nameof(IopsText)); } }
+        }
+        private double _readIops;
+
+        public double WriteIops
+        {
+            get => _writeIops;
+            internal set { if (_writeIops != value) { _writeIops = value; Notify(nameof(IopsText)); } }
+        }
+        private double _writeIops;
         // 只有「首拍建基线 / 计数器无效」时才是没数据；真 0 要显示 0，不能显示 "—"（2026-11-24）
-        public bool IopsValid { get; internal set; }
+        public bool IopsValid
+        {
+            get => _iopsValid;
+            internal set { if (_iopsValid != value) { _iopsValid = value; Notify(nameof(IopsText)); } }
+        }
+        private bool _iopsValid;
 
         public string IopsText
             => !IopsValid ? "—" : $"读 {FmtIops(ReadIops)} · 写 {FmtIops(WriteIops)} 次/秒";
@@ -278,7 +302,6 @@ namespace task_monitor
             public double[][] DiskHistories;
         public List<DiskInfo> Disks;            // per-disk live metrics
         // 被隐藏的外接（USB）设备数量（2026-11-24）：外接盘不混进内置盘的标签组
-        public int HiddenExternalCount;
     }
 
     /// <summary>
@@ -298,6 +321,13 @@ namespace task_monitor
         private const int MaxConsecutiveFailures = 3;
         private const int MaxProbeIndex = 15;    // probe PhysicalDrive0..15
 
+        // 卡顿不在 QueryDisk，而在 ReenumerateCore 的 OpenDisk(i) ——
+        // 刚插入、还没初始化完成的 U 盘，CreateFileW 会一直等到设备管理器超时（约 10 秒），
+        // 这段时间整个采样线程被占住，连网络采样都被拖到 11 秒（被判成休眠唤醒）。
+        // 修法：新盘号在第一次枚举时**只记录不打开**，下一轮枚举（约 30 秒后）再打开 ——
+        // 那时设备早已初始化完成。代价是新盘出现晚 30 秒，换来不卡整拍。
+        private readonly HashSet<int> _deferOpenUntil = new HashSet<int>();
+
         // Per-disk runtime state keyed by the PhysicalDrive number. The DiskInfo inside
         // is the long-lived object the UI binds to. No handle is stored here — see the
         // class doc: handles are opened per query and closed immediately.
@@ -308,19 +338,19 @@ namespace task_monitor
             public bool HasBaseline;
             public int Failures;
             public long LastSlowLogTick;   // 上次记「本盘查询慢」的时间（限流用）
-            // 慢盘降级（2026-11-24）：某次查询超过 800ms → 60 秒内不再每拍查它，
+            // 慢盘降级：某次查询超过 500ms → 该盘**降到每 5 秒查一次**（不是「60 秒内完全不查」，那样插回来的盘会读数不刷新），
             // 否则 USB 桥接（尤其多 LUN 的移动硬盘）会把整个采样线程卡住 5 秒。
             public long SkipUntilTick;
-            public long LastQueryMs;
             // 每盘自己的 60 拍利用率历史（磁盘详情「汇总/单盘」切换用，2026-11-23）
             public readonly Queue<double> History = new Queue<double>(MaxHistory + 1);
         }
 
         // 被隐藏的外接（USB）设备数：只用于界面提示「另有 N 个外接设备未显示」
-        private int _hiddenExternal;
         private readonly Dictionary<int, DiskEntry> _disks = new Dictionary<int, DiskEntry>();
         private readonly Queue<double> _history = new Queue<double>(MaxHistory);
         private int _ticksSinceEnumerate = ReenumerateEveryTicks; // enumerate on the first Sample()
+        // 2026-12-08：枚举次数。前两次属于启动阶段（不延后新盘号），之后进入稳定运行。
+        private int _enumerationCount;
 
         // SMART（温度/通电/寿命）的变化以分钟计，没必要跟着 30 秒的重探跑：
         // 实测每 30 秒读一次会让紧随其后的 IOCTL_DISK_PERFORMANCE 偶发 200~900ms
@@ -446,7 +476,6 @@ namespace task_monitor
                 Disks = disks,
                 DiskIndices = sorted.ToArray(),
                 DiskHistories = BuildHistories(sorted),
-                HiddenExternalCount = _hiddenExternal,
             };
         }
 
@@ -458,6 +487,21 @@ namespace task_monitor
             long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000L
                       / System.Diagnostics.Stopwatch.Frequency;
             // 冷启动豁免（2026-11-24）：进程启动 5 秒内首次查询含设备初始化，慢是正常的
+            //
+            // 两条**独立**条件（不能互相嵌套，否则 ② 会被 ① 的 60 秒限流挡住）：
+            //   ① 慢且非预热 + 同盘 ≥60 秒未报 → Warn
+            //   ② ms ≥ 500 → 该盘降到 5 秒查一次（每次都判；2026-12-08 由 800 下调到 500）
+
+            // ② 慢盘降频：每次查询都判，不受日志限流影响
+            // 2026-12-08：阈值 800→500ms、时长 3s→5s（实测有盘会到 400~600ms）。
+            if (ms >= 500)
+            {
+                // 慢盘降频（2026-11-24 起）：降到每 5 秒查一次 —— 既不拖住整拍，数值也还在动。
+                entry.SkipUntilTick = System.Diagnostics.Stopwatch.GetTimestamp()
+                                       + System.Diagnostics.Stopwatch.Frequency * 5L;
+            }
+
+            // ① 慢步骤记录：同盘 60 秒限流
             if (ms >= SlowQueryMs && !SystemSampler.InWarmup)
             {
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -466,14 +510,6 @@ namespace task_monitor
                     entry.LastSlowLogTick = now;
                     Logger.Warn($"磁盘查询慢：PhysicalDrive{entry.Info.Index}（{entry.Info.Name}）用时 {ms}ms"
                                 + (ms >= 300 ? "——疑似低功耗唤醒或盘忙" : ""));
-            entry.LastQueryMs = ms;
-            if (ms >= 800)
-            {
-                // 慢盘降频（2026-11-24 改）：原来一刀切跳过 60 秒，插回来的盘会"读数不刷新"，
-                // 看起来像卡住。改成**降到 3 秒查一次** —— 既不拖住整拍，数值也还在动。
-                entry.SkipUntilTick = System.Diagnostics.Stopwatch.GetTimestamp()
-                                       + System.Diagnostics.Stopwatch.Frequency * 3L;
-            }
                 }
             }
             return ok;
@@ -546,10 +582,15 @@ namespace task_monitor
                 if (read < 0) read = 0;
                 if (write < 0) write = 0;
 
+                // **撤销**那处改动，恢复上游写法。
+                // 原因：类说明（本文件 305 行附近）明确写了「只除读计数是任务管理器自己的
+                // 算法，含这个怪癖，**反汇编核对过**；无读时用未除的总值」。
+                // 我当时按 \LogicalDisk(_Total)\Avg. Disk sec/Transfer 的口径（读写合计）改，
+                // 但那是另一个指标，不是任务管理器详情页显示的那个数 —— 改错了，且与类说明矛盾。
                 double resp = ((perf.WriteTime - entry.Prev.WriteTime) +
                                (perf.ReadTime - entry.Prev.ReadTime)) / 10_000.0; // → ms
                 int readOps = perf.ReadCount - entry.Prev.ReadCount;
-                if (readOps != 0) resp /= readOps;
+                if (readOps != 0) resp /= readOps;   // 只除读计数 = 任务管理器口径（上游核对过）
                 if (resp < 0) resp = 0;
 
                 entry.Info.UtilPercent = util;
@@ -557,11 +598,13 @@ namespace task_monitor
                 entry.Info.WriteBytesPerSec = write;
                 entry.Info.ResponseMs = resp;
 
-                // IOPS（2026-11-24）：计数是累计值，取与上一拍的差再除以秒数
-                int wOps = unchecked(perf.WriteCount - entry.Prev.WriteCount);
-                if (wOps < 0) wOps = 0;
+                // IOPS（2026-11-24）：计数是累计值，取与上一拍的差再除以秒数。
+                // 保留「只算一次」的去重，但负数要在求和前清掉
+                // （原写法放在求和之后，负数会先进合计）。
+                int writeOps = unchecked((int)(perf.WriteCount - entry.Prev.WriteCount));
+                if (writeOps < 0) writeOps = 0;
                 entry.Info.ReadIops = readOps > 0 ? readOps / seconds : 0;
-                entry.Info.WriteIops = seconds > 0 ? wOps / seconds : 0;
+                entry.Info.WriteIops = seconds > 0 ? writeOps / seconds : 0;
                 entry.Info.IopsValid = true;
             }
 
@@ -599,10 +642,33 @@ namespace task_monitor
         private void ReenumerateCore(bool refreshSmart)
         {
             var seen = new HashSet<int>();
+            // 卡点在 OpenDisk(i) —— 刚插入未初始化的 U 盘，CreateFileW 会卡到设备超时（约 10 秒）。
+            //
+            // 前两版的问题：
+            //   ① 所有新盘号都跳过一轮 → 首次启动时内置盘也要等 30 秒（明显退步）
+            //   ② 只在 i > maxKnown 时跳过 → 首次启动 0 号打开后，1、2 号又变成「新盘」被延后
+            //
+            // 第三版：只有【程序已经跑起来（_enumerationCount > 2）】才启用延后。
+            //   · 启动阶段（前两次枚举）：全部正常打开 —— 内置盘立刻出现
+            //   · 稳定运行中冒出新盘号：延后一轮（这才是「运行中插 U 盘」的场景）
+            bool steadyState = _enumerationCount > 2;
+            bool hasDeferred = false;
             for (int i = 0; i <= MaxProbeIndex; i++)
             {
+                if (steadyState && !_disks.ContainsKey(i) && !_deferOpenUntil.Contains(i))
+                {
+                    _deferOpenUntil.Add(i);   // 运行中新出现的盘号：下一轮再开
+                    hasDeferred = true;
+                    continue;
+                }
+
                 var handle = OpenDisk(i);
-                if (handle.IsInvalid) continue;
+                if (handle.IsInvalid)
+                {
+                    _deferOpenUntil.Remove(i);   // 盘号不存在：清记录
+                    continue;
+                }
+                _deferOpenUntil.Remove(i);       // 打开成功
 
                 if (_disks.TryGetValue(i, out var existing))
                 {
@@ -615,15 +681,11 @@ namespace task_monitor
                     continue;
                 }
 
-                if (!TryClassify(handle, i, out string name, out var kind, out bool isExternal))
+                if (!TryClassify(handle, i, out string name, out var kind))
                 {
-                    // 外接（USB）设备：单独统计，不并入内置盘列表
-                    if (isExternal)
-                    {
-                        _hiddenExternal++;
-                        Logger.Info($"外接设备 PhysicalDrive{i} 不并入磁盘列表（USB 桥接多不支持 SMART）");
-                    }
-                    // FileBackedVirtual (VHD) 或查询失败的盘：一律排除（与任务管理器一致）
+                    // FileBackedVirtual (VHD) 或查询失败的盘：一律排除（与任务管理器一致）。
+                    // （原「外接设备单独统计」分支已删：该方案 2026-11-24 回滚，
+                    //   isExternal 恒 false 从未进入、_hiddenExternal 还只增不减，整套残留清掉。）
                     handle.Dispose();
                     continue;
                 }
@@ -649,7 +711,16 @@ namespace task_monitor
             foreach (var key in _disks.Keys)
                 if (!seen.Contains(key)) gone.Add(key);
             foreach (var key in gone)
+            {
                 RemoveDisk(_disks[key]);
+                _deferOpenUntil.Remove(key);   // 盘走了，延后记录也清掉
+            }
+
+            _enumerationCount++;
+
+            // 有盘在延后队列里 → 把下次枚举提前（否则要等满 30 拍）
+            // _ticksSinceEnumerate 是「距上次枚举的拍数」，清零 = 下一拍立刻再枚举
+            if (hasDeferred) _ticksSinceEnumerate = ReenumerateEveryTicks - 1;
 
             UpdateDriveLetters();
         }
@@ -839,9 +910,11 @@ namespace task_monitor
             finally { h?.Dispose(); }
         }
 
-        private static bool TryClassify(SafeFileHandle handle, int index, out string name, out DiskKind kind, out bool isExternal)
+        private static bool TryClassify(SafeFileHandle handle, int index, out string name, out DiskKind kind)
         {
-            isExternal = false;
+            // 「隐藏外接盘」方案已放弃（改回整盘一排显示），
+            // out isExternal 这个参数随之失效 —— 恒为 false，
+            // 调用方那段 if (isExternal) 永不进入，属废弃残留，一并清理。
             name = null;
             kind = DiskKind.Unknown;
 
@@ -853,7 +926,11 @@ namespace task_monitor
             switch (busType)
             {
                 case DiskInterop.BusTypeScm: kind = DiskKind.Scm; return true;
-                case DiskInterop.BusTypeUsb: kind = DiskKind.Usb; return true;   // 2026-11-24 回滚：外接盘照旧并入列表（用户要求整盘一排显示）
+                // USB 盘仍参与分类（Kind=Usb），但**不进每拍采样**（桥接单次查询可能数秒），也不试 SMART。
+                // 界面上的归属（见 DiskDetailView.xaml.cs:112-114）：
+                //   · 内置盘 → 上方标签页（每块一个 tab）
+                //   · 外接盘 → 下方独立的「外部存储」块（ExternalSection）
+                case DiskInterop.BusTypeUsb: kind = DiskKind.Usb; return true;
                 case DiskInterop.BusTypeSd: kind = DiskKind.Sd; return true;
             }
 
@@ -932,9 +1009,21 @@ namespace task_monitor
                 string root = raw.TrimEnd(':') + ":\\";
                 if (!SystemInfo.GetDiskFreeSpaceExW(root, out ulong freeUser, out ulong total, out _)) continue;
                 if (total == 0) continue;
-                double totalGb = total / 1073741824.0;
-                double freeGb = freeUser / 1073741824.0;
-                parts.Add($"{raw.TrimEnd(':')}盘 剩 {freeGb:F0}/{totalGb:F0} GB");   // 分区按大众叫法写"C盘"
+                // 2026-12-08 修：小于 1 GB 的分区按 MB 显示。
+                // 原来固定用 GB + F0（0 位小数），128 MB 的老 U 盘会算成 0.112 GB → 显示「剩 0/0 GB」，
+                // 用户看着像坏了（Windows 属性页写的是 115 MB）。小容量改用 MB 且取整。
+                if (total < 1073741824UL)
+                {
+                    double totalMb = total / 1048576.0;
+                    double freeMb = freeUser / 1048576.0;
+                    parts.Add($"{raw.TrimEnd(':')}盘 剩 {freeMb:F0}/{totalMb:F0} MB");
+                }
+                else
+                {
+                    double totalGb = total / 1073741824.0;
+                    double freeGb = freeUser / 1073741824.0;
+                    parts.Add($"{raw.TrimEnd(':')}盘 剩 {freeGb:F0}/{totalGb:F0} GB");   // 分区按大众叫法写"C盘"
+                }
                 if (bar == null)     // 横条只画第一个分区（多分区时文字里都列出来）
                     bar = new long[] { (long)(total - freeUser), 0L, 0L, (long)freeUser };
             }

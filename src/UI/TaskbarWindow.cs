@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -59,10 +64,11 @@ namespace task_monitor
         // bottom row moves to the next cell, leaving an intentional alignment hole.
         // ComputeLayout derives drawing, hit-testing and popup anchors from the same geometry.
         private const float ITEM_GAP = 0f;                 // groups sit flush against each other
-        // 四组同宽（2026-11-16 要求）：网络那组原本是 96（要容下「↑ 3.1 KB/s」），
+        // 四组**基本**同宽：前三组 70、网络组 86（要容下「↑ 3.1 KB/s」）——
+        // 原注释写「四组同宽」与实际数组不符。网络那组原本是 96，
         // 结果三列里它比别的宽 26 DIP，看着像一列没对齐。改成与其它三组一致后，
         // 竖排/横排里所有列宽都相等；数值特别长时靠缩小该格字号/省略处理（见 Draw 的网络格）。
-        private static readonly float[] GroupWidths = { 70f, 70f, 70f, 86f }; // 四组同宽 (DIPs at 96 DPI)
+        private static readonly float[] GroupWidths = { 70f, 70f, 70f, 86f }; // 前三组 70、网络组 86（DIPs at 96 DPI）
         private const int GroupCount = 4;                  // up to four two-row cells
         private const int SlotCount = 5;                   // hit slots: CPU/内存/磁盘/GPU/网络
         private const int PackedPositionCount = 8;         // five items + GPU's second row + alignment holes
@@ -132,9 +138,9 @@ namespace task_monitor
         // 这些下限是 **13px Segoe UI 的实测宽度**，不是审美：最宽堆叠行「内存+100%」=57.7 DIP
         // → 格 65 + 内缩 3 还留 1.3；最宽网络值「1192.1 MB/s」≈71.3 → 列 80 才不撞。
         // 格子是 NO_WRAP，低于下限就会重叠而不是截断。网格行只降到 18（不是条带的 16），
-        // 18 仍能居中 17.3 DIP 的行盒且不擦边 —— 这是「仍保持美观」那半条要求。
+        // 18 仍能居中 17.3 DIP 的行盒且不擦边 —— 兼顾数值可读与视觉平衡。
         // 单行条带本身就是 16 DIP（已是最紧），不参与。
-        private static readonly float[] CompactGroupWidths = { 65f, 65f, 65f, 80f };  // 同上：紧凑模式也同宽
+        private static readonly float[] CompactGroupWidths = { 65f, 65f, 65f, 80f };  // 同上：紧凑模式同理（前三 65、网络 80）
         private static float GroupW(int g, bool compact) => (compact ? CompactGroupWidths : GroupWidths)[g];
         private static float GridRowH(bool compact) => compact ? 18f : GRID_ROW_H;
         private static float StripBlockH(bool compact) => compact ? 40f : STRIP_BLOCK_H;
@@ -1543,6 +1549,17 @@ namespace task_monitor
                 // stranded (569,0) overlay in the 2026-10-06 log sat there for 49s+).
                 IntPtr embedTarget = classical ? hBar : taskbar;
                 bool embedded = false;
+                // 这里**刻意不改** WS_POPUP -> WS_CHILD。
+                // 官方文档（SetParent 备注）要求「hWndNewParent 非 NULL 时应先清 WS_POPUP、
+                // 再设 WS_CHILD」，不改会让窗口同时带两种特性的语义。本程序不改，理由：
+                //   ① 悬浮模式必须是顶级窗口（WS_CHILD 窗口不能是顶级），
+                //      同一份窗口代码要支持两种形态，改样式就得在每次切换时来回改，
+                //      每改一次都要重建 Z 序与 DWM 状态 —— 风险远大于收益。
+                //   ② 覆盖层自己用 D2D 绘制、自己处理 WM_NCHITTEST、自身带 WS_EX_NOACTIVATE，
+                //      完全不需要「真子窗口」的行为（不参与父窗口布局、不继承父窗口消息）。
+                //   ③ SetParent 已经给了我们唯一需要的东西：**坐标相对父窗口**。
+                // 实测长期稳定（多显示器 / 经典任务栏 / 悬浮切换都正常）。
+                // 如果非要改成 WS_CHILD，必须同时改「悬浮模式创建路径」并重新验证全部形态。
                 for (int attempt = 1; attempt <= SetParentMaxAttempts; attempt++)
                 {
                     IntPtr prevParent = WindowInterop.SetParent(hwnd, embedTarget);
@@ -1805,13 +1822,13 @@ namespace task_monitor
             //                         ? layout.PositionOf(3) / 2 : -1;
             //     if (g != netBlockGroup && g != gpuBlockGroup) ...画中线...
             //
-            // 上游为什么排除它们（2026-10-17 的需求，旧注释原话是 "no divider cuts them"）：
+            // 上游为什么排除它们（旧注释原话是 "no divider cuts them"）：
             // 网络 ↑/↓ 和「两者」的使用率+温度，各自都是两行、属于**同一块硬件**
             // （同一张网卡、同一颗 GPU），所以本意是让这一对读成一个格子而不是两个指标。
-            // 2026-10-17 那条记录只写了决定、没写理由，所以上面这句是**推断的意图、不是原文引用**。
+            // 上游那条记录只写了决定、没写理由，所以上面这句是**推断的意图、不是原文引用**。
             //
-            // 本分支为什么照画（2026-11-10）：旁边那些会画线的指标一对比，缺线的那块更像渲染 bug
-            // 而不是设计 —— 用户的原话就是「有的格子有线、有的没有」，而 README 自带的截图里
+            // 本程序为什么照画（2026-11-10）：旁边那些会画线的指标一对比，缺线的那块更像渲染 bug
+            // 而不是设计 —— 现象是「有的格子有线、有的没有」，而 README 自带的截图里
             // 那条线是有的。统一把格子框起来是两者中更不容易引起误解的做法。
             // **要恢复上游行为**：把上面那两处排除原样加回来（竖排那边有一份同样的决定）。
             if (s.Owner._showSeparators)
@@ -2421,7 +2438,7 @@ namespace task_monitor
 
             // 列按精确步长摆放，让第一列正好从格子左边缘开始、最后一列正好停在右边缘：
             // 用 `left + c` 逐列累加的话，在分数 DPI 下最多会漂 1 DIP，
-            // 右侧就会留出一条看得见的缝 —— 正是 2026-11-09 反馈里指的那个。
+            // 右侧就会留出一条看得见的缝。
             int cols = (int)Math.Round(w);
             if (cols < 2) return;
             float step = w / cols;
@@ -2637,9 +2654,9 @@ namespace task_monitor
         // `?.` guards at the Commit/SetDpi call sites safe while the pipeline is down.
         private static void ReleaseDeviceResources(RenderState s)
         {
-            try { s.DCompVisual?.SetContent(null); } catch { }
-            try { s.DCompTarget?.SetRoot(null); } catch { }
-            try { s.DComp?.Object?.Commit(); } catch { }
+            try { s.DCompVisual?.SetContent(null); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { s.DCompTarget?.SetRoot(null); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { s.DComp?.Object?.Commit(); } catch { /* 退出清理，单步失败无副作用 */ }
             // Release the target/visual RCWs NOW, not at GC time. DirectComposition keeps the
             // HWND bound to its target until the target object is destroyed, and the rebuilt
             // pipeline's CreateTargetForHwnd then fails with
@@ -2654,7 +2671,7 @@ namespace task_monitor
             s.DComp?.Dispose();
             s.DComp = null;
 
-            try { s.D2dContext?.SetTarget(null); } catch { }
+            try { s.D2dContext?.SetTarget(null); } catch { /* 退出清理，单步失败无副作用 */ }
             s.BackBufferBitmap?.Dispose();
             s.BackBufferBitmap = null;
             s.BackBufferSurface?.Dispose();
@@ -2708,7 +2725,7 @@ namespace task_monitor
         private static void ReleaseCom<T>(ref IComObject<T> obj)
         {
             try { obj?.Dispose(); }
-            catch { }
+            catch { /* 退出清理，单步失败无副作用 */ }
             finally { obj = null; }
         }
 
@@ -3004,10 +3021,11 @@ namespace task_monitor
         //   TaskbarAl = 1（居中）→ 图标组竖直居中、开始按钮在中段 → **顶端是空的**
         //   TaskbarAl = 0（靠上）→ 图标组从顶端排起、开始按钮就在顶端 → 用**托盘那一端**
         //
-        // 所以规则是「避开始按钮」：开始在中间就贴顶端，开始在顶端就挂到托盘上方（2026-11-10 的要求）。
+        // 所以规则是「避开始按钮」：开始在中间就贴顶端，开始在顶端就挂到托盘上方。
         // 因为托盘矩形每拍都读**实时**值，覆盖层也会跟着托盘图标的增减移动。
         //
-        // 切换任务栏对齐方式**不用重启**就能翻过来：RepositionOverlay 每 1 秒调一次
+        // 切换任务栏对齐方式**不用重启**就能翻过来：RepositionOverlay 每 100ms 调一次
+        // （原注释写「每 1 秒」，位置跟随定时器已改为 100ms）
         // CalcPositionVertical，返回值一变就移动窗口。
         //
         // 历史：2026-11-10 之前这里复用了横排的三档锚点（开关关 → 托盘端，开 → 角落或开始按钮上方），
@@ -3748,7 +3766,7 @@ namespace task_monitor
                     using (var p = System.Diagnostics.Process.GetProcessById((int)_explorerPid))
                         if (!p.HasExited) return _explorerPid;
                 }
-                catch { }
+                catch { /* 几何暂不可用 */ }
                 _explorerPid = 0;
             }
             foreach (var p in System.Diagnostics.Process.GetProcessesByName("explorer"))
@@ -3864,7 +3882,7 @@ namespace task_monitor
             bool want = s.Owner._floatingFullscreenHide && FullscreenAppOnScreen(hwnd);
             if (want == s.FloatFullscreenHidden) { s.FloatFullscreenStreak = 0; return; }
             if (want && s.FloatPressed) { s.FloatFullscreenStreak = 0; return; }
-            // 隐藏要连续两次 tick 都判为全屏才执行（约 2 秒）：全屏/非全屏交界处会出现持续
+            // 隐藏要连续两次 tick 都判为全屏才执行（约 240 ms —— 2026-12 起探测改为 120 ms 定时器，原来是 1 秒 tick，注释没跟上）：全屏/非全屏交界处会出现持续
             // 一两拍的误判（切窗口、动画期间某个满屏宿主窗口短暂拿到焦点），只判一拍就会
             // 「隐藏→1 秒后恢复」地闪（2026-11-11 实测日志里那一串抖动）。恢复不设门槛：
             // 判断已不成立就立刻回来，绝不多藏。
@@ -3925,7 +3943,7 @@ namespace task_monitor
                 s.DCompTarget?.SetRoot(s.DCompVisual);
                 s.DComp.Object.Commit();
             }
-            catch { }
+            catch { /* 几何暂不可用 */ }
         }
 
         // Clear space kept between the widget and a detail popup when the widget steps aside —
@@ -4309,7 +4327,7 @@ namespace task_monitor
             }
             // 跟紧，不迟滞：居中任务栏增减图标会让 Start 平移半个图标（≈22px），
             // 曾经试过「连续 2 拍稳定才移动」来压这个抖动，实测体验更差（慢一拍），
-            // 与本程序「轻、快、跟手」的定位冲突，已回退（2026-11-12 实测反馈）。
+            // 与本程序「轻、快、跟手」的定位冲突，已回退（2026-11-12 实测）。
             Logger.Debug(Logger.LogChannel.Taskbar, $"重定位（Win11 锚点{(force ? "，强制" : "")}）：xRel {s.LastPlaceX}→{xRel}，y {s.LastPlaceY}→{bandY}，尺寸={s.PhysicalWidth}x{s.PhysicalHeight}");
             // 锚点输入快照：位置一变就记录它依据的原始矩形。没有这一行，"xRel 887→865→887"
             // 这种 22px 级抖动只能靠猜是谁在动（Start 按钮 / 托盘 / 对齐方式 / Widgets 预留）。
@@ -4577,7 +4595,7 @@ namespace task_monitor
         // 所有坐标都相对 ReBar 的客户区，所以上/下/左/右停靠都不需要自己算边缘。
         // --------------------------------------------------------------------
         /// <summary>
-        /// 搬完窗口立刻重绘一帧。2026-11-28（VM 改分辨率反馈）：只靠采样 tick（1 秒）重绘，
+        /// 搬完窗口立刻重绘一帧。只靠采样 tick（1 秒）重绘的话，
         /// 旧位置会留一块白色残影直到下一拍——这里是"搬走就擦干净"。
         /// </summary>
         private static void RepaintNow(IntPtr hwnd)
@@ -4648,7 +4666,7 @@ namespace task_monitor
                         Logger.WarnOnce("band-move-timeout", "任务按钮带移动超时（explorer 无响应/卡死）——本轮经典重定位跳过");
                         return;
                     }
-                    // 2026-11-28（VM Win10 反馈）：原来 x 取"收缩后的按钮带右缘 +2"，
+                    // 原来 x 取"收缩后的按钮带右缘 +2"，
                     // 在按钮少的机器上覆盖层离托盘还有一大截，看着像"跑到中间/左边"。
                     // 现在优先**贴托盘**：托盘（TrayNotifyWnd）左边界往左退自身宽度。
                     // 托盘可能挂在 Shell_TrayWnd 下（而不是本族嵌入的 ReBar 下），三级兜底：
@@ -4933,7 +4951,7 @@ namespace task_monitor
                         while (_calls.Count > NATIVE_CALL_QUEUE_CAP)
                         {
                             var dropped = _calls.Dequeue();
-                            try { dropped.Done?.Set(); } catch { }
+                            try { dropped.Done?.Set(); } catch { /* 信号量可能已释放 */ }
                         }
                     }
                     _ready.Set();
@@ -4950,7 +4968,7 @@ namespace task_monitor
                     while (_calls.Count > 0)
                     {
                         var dropped = _calls.Dequeue();
-                        try { dropped.Done?.Set(); } catch { }
+                        try { dropped.Done?.Set(); } catch { /* 退出清理，单步失败无副作用 */ }
                     }
                 }
                 _ready.Set();
@@ -4968,8 +4986,8 @@ namespace task_monitor
                     lock (_calls) req = _calls.Count > 0 ? _calls.Dequeue() : null;
                     if (req == null) continue;
                     try { req.Run(); }
-                    catch { }
-                    finally { try { req.Done?.Set(); } catch { } }
+                    catch { /* 信号量可能已释放 */ }
+                    finally { try { req.Done?.Set(); } catch { /* 信号量可能已释放 */ } }
                 }
             }
         }
@@ -5763,7 +5781,10 @@ namespace task_monitor
                     }
                     if (wParam == (IntPtr)TIMER_ID_FLOAT_PEEK_WATCH)
                     {
-                        StepFloatPeekWatch(hwnd, StateOf(hwnd));
+                        // 窗口销毁瞬间定时器消息可能仍在队列里，
+                        // StateOf 返回 null 会空引用。与上面 FULLSCREEN 分支保持同一写法。
+                        var peekState = StateOf(hwnd);
+                        if (peekState != null) StepFloatPeekWatch(hwnd, peekState);
                         return IntPtr.Zero;
                     }
                     if (wParam == (IntPtr)TIMER_ID_FLOAT_SLIDE)
@@ -5795,11 +5816,11 @@ namespace task_monitor
                             new Action(() => System.Windows.Application.Current.Shutdown()));
                         return IntPtr.Zero;
                     }
-                    // 测试钩子（2026-11-25）：fast-exit.sentinel 走「关机/注销」的极速路径，
-                    // 用于不真的注销也能验证那条链路。
+                    // 自检钩子（2026-11-25）：fast-exit.sentinel 走「关机/注销」的极速路径，
+                    // 用于不真的注销也能验证那条链路。见 ConsumeFastExitSentinel 的说明。
                     if (ConsumeFastExitSentinel())
                     {
-                        Logger.Info("检测到 fast-exit.sentinel——测试极速退出路径");
+                        Logger.Info("检测到 fast-exit.sentinel——执行极速退出自检");
                         System.Windows.Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                         {
                             (System.Windows.Application.Current as App)?.FastShutdownForTest();
@@ -6009,7 +6030,14 @@ namespace task_monitor
         private static string FastExitSentinelPath => System.IO.Path.Combine(
             System.AppDomain.CurrentDomain.BaseDirectory, FastExitSentinelName);
 
-        /// <summary>测试用：模拟「关机 / 注销」的极速退出（不真的注销）。</summary>
+        /// <summary>
+        /// 自检钩子：模拟「关机 / 注销」的极速退出路径（不真的注销）。
+        ///
+        /// 为什么留着：关机/注销这条路只在真关机时才走到，平时改完代码没法验证。
+        /// 在 exe 旁边放一个 fast-exit.sentinel，程序下一拍就按那条路径退出，
+        /// 用来确认「快速退出」这条链路没坏。文件不存在时本方法直接返回 false，
+        /// 对正常使用没有影响。
+        /// </summary>
         private static bool ConsumeFastExitSentinel()
         {
             try
@@ -6020,7 +6048,7 @@ namespace task_monitor
                     return true;
                 }
             }
-            catch { }
+            catch { /* 退出清理，单步失败无副作用 */ }
             return false;
         }
 
@@ -6160,7 +6188,7 @@ namespace task_monitor
             public IComObject<ID2D1Brush> HighlightBrush;
             public IComObject<ID2D1Brush> HoverBrush;
             public IComObject<ID2D1Brush> SeparatorBrush;
-            // 已用走势（设置 → 外观）：填充区域和它 1 DIP 的顶边。固定的强调蓝 + 低透明度 ——
+            // 已用走势（设置 → 外观）：填充区域和它 **2 DIP** 的顶边（原注释写 1 DIP）；颜色**每次绘制都跟随设置或系统强调色**，不是固定蓝 ——
             // **故意不**让 ApplyTaskbarTheme 重新着色：它必须在浅色和深色任务栏上都看得见，
             // 而那个对比度着色要么融进背景、要么被压成文字色。
             public IComObject<ID2D1Brush> UsageGraphFillBrush;

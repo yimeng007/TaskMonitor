@@ -1,9 +1,16 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Threading;
 
 namespace task_monitor
@@ -57,8 +64,146 @@ namespace task_monitor
         // Clash for Windows / Clash Verge / 各家面板的默认控制端口；用户没填地址时用它。
         public const string DefaultAddress = "127.0.0.1:9090";
 
+        // ---- 自动探测 GUI 的真实 external-controller ----
+        // 背景：mihomo 文档里的 `external-controller: 127.0.0.1:9090` 只是**示例值**，
+        // 各类 GUI 的实际行为差别很大：
+        //   · Clash Verge (Rev)：默认为 **127.0.0.1:9097**（2026-12-09 核对上游源码
+        //     clash-verge-rev/src-tauri/src/config/clash.rs，mixed-port=7897、
+        //     external-controller=9097）；部分版本改成随机端口，或只开命名管道
+        //     external-controller-pipe。
+        //   · Clash for Windows：默认 127.0.0.1:9090，可在界面里改。
+        //   · FlClash：默认混合端口 7890、控制端口 9090（官方 FAQ）。
+        //   · Mihomo Party：默认 9090，也可能改。
+        // 于是「默认值连不上」成了常态：功能看起来开了，实际永远读不到数据。
+        // 这里在跑第一次轮询之前扫一遍各 GUI 的配置文件，把真实的 controller
+        // （以及 secret）读出来 —— 用户零配置即可用；读不到就退回 DefaultAddress。
+        // 只读本地配置文件，不发任何网络请求，不碰注册表。
+
+        /// <summary>各 GUI 可能写 external-controller 的配置文件（按探测优先级）。</summary>
+        private static List<string> GuiConfigCandidates()
+        {
+            var list = new List<string>();
+            string roaming = null, local = null, userProfile = null;
+            try { roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData); } catch { /* 系统目录不可用 */ }
+            try { local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); } catch { /* 系统目录不可用 */ }
+            try { userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } catch { /* 系统目录不可用 */ }
+
+            if (!string.IsNullOrEmpty(roaming))
+            {
+                // Clash Verge Rev
+                list.Add(Path.Combine(roaming, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"));
+                // 旧版 Clash Verge
+                list.Add(Path.Combine(roaming, "clash-verge", "clash-verge.yaml"));
+                // Mihomo Party
+                list.Add(Path.Combine(roaming, "Mihomo Party", "config.yaml"));
+            }
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                // Clash for Windows
+                list.Add(Path.Combine(userProfile, ".config", "clash", "config.yaml"));
+                // 原生 mihomo
+                list.Add(Path.Combine(userProfile, ".config", "mihomo", "config.yaml"));
+            }
+            if (!string.IsNullOrEmpty(local))
+            {
+                list.Add(Path.Combine(local, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"));
+            }
+            return list;
+        }
+
+        /// <summary>从 YAML 文本里读一个顶层标量键（取第一个匹配）。
+        /// 只处理 key: value / key: "value" / key: 'value'，够读 controller/secret。</summary>
+        private static string ReadScalar(string yaml, string key)
+        {
+            if (string.IsNullOrEmpty(yaml)) return null;
+            foreach (string raw in yaml.Split('\n'))
+            {
+                string s = raw.TrimEnd('\r').TrimStart();
+                if (s.Length == 0 || s[0] == '#') continue;
+                if (!s.StartsWith(key + ":", StringComparison.Ordinal)) continue;
+
+                string v = s.Substring(key.Length + 1).Trim();
+
+                // 去掉行内注释：YAML 规则是「**空格后的 #** 才算注释」，
+                // 所以 secret: ab#cd 里的 # 是密钥的一部分，不能截断。
+                // 同时仍要尊重引号："a # b" 整个是值。
+                var sb = new StringBuilder(v.Length);
+                bool inS = false, inD = false;
+                for (int i = 0; i < v.Length; i++)
+                {
+                    char c = v[i];
+                    if (c == '\'' && !inD) { inS = !inS; sb.Append(c); continue; }
+                    if (c == '"' && !inS) { inD = !inD; sb.Append(c); continue; }
+                    // 只有「前面是空白（或行首）+ #」才是注释起点
+                    if (c == '#' && !inS && !inD && (i == 0 || char.IsWhiteSpace(v[i - 1]))) break;
+                    sb.Append(c);
+                }
+                v = sb.ToString().Trim().Trim('\'', '"').Trim();
+                if (v.Length > 0) return v;
+            }
+            return null;
+        }
+
+        /// <summary>识别 GUI 模板里的 secret 占位符（不是真实密钥）。</summary>
+        private static bool LooksLikePlaceholderSecret(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            string low = s.Trim().ToLowerInvariant();
+            return low == "set-your-secret"
+                || low == "your-secret"
+                || low == "yoursecret"
+                || low == "changeme"
+                || low == "change-me"
+                || low == "password"
+                || low == "secret"
+                || low == "your_secret"
+                || low.StartsWith("set-your-", StringComparison.Ordinal)
+                || low.StartsWith("your-", StringComparison.Ordinal)
+                || low.Contains("placeholder");
+        }
+
+        /// <summary>探测 GUI 的 external-controller。null = 没找到可用的（退回默认值）。
+        /// 只接受 host:port 形式的 TCP 地址；命名管道跳过（本采样器走 HTTP over TCP）。</summary>
+        internal static string ProbeGuiController(out string secret)
+        {
+            secret = null;
+            foreach (string path in GuiConfigCandidates())
+            {
+                try
+                {
+                    if (!File.Exists(path)) continue;
+                    var fi = new FileInfo(path);
+                    if (fi.Length <= 0 || fi.Length > 4 * 1024 * 1024) continue;
+
+                    string yaml = File.ReadAllText(path);
+                    string addr = ReadScalar(yaml, "external-controller");
+                    if (string.IsNullOrEmpty(addr)) continue;
+
+                    // 命名管道 / unix socket 一律跳过
+                    if (addr.StartsWith("\\\\.\\", StringComparison.Ordinal)) continue;
+                    if (addr.IndexOf(".sock", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+
+                    // 必须是 host:port
+                    int colon = addr.LastIndexOf(':');
+                    if (colon <= 0) continue;
+                    if (!int.TryParse(addr.Substring(colon + 1), out int port) || port <= 0 || port > 65535)
+                        continue;
+
+                    secret = ReadScalar(yaml, "secret");
+                    string src = Path.GetFileName(Path.GetDirectoryName(path));
+                    Logger.Info("Clash 集成：从 GUI 配置读到 external-controller = " + addr
+                              + "（来源 " + src + "）"
+                              + (string.IsNullOrEmpty(secret) ? "，无 secret" : "，含 secret"));
+                    return addr;
+                }
+                catch { /* 单个文件读失败不影响下一个 */ }
+            }
+            return null;
+        }
+
+
         // 超时跟着采样节奏走：固定 2.5 秒时，用户选 0.5 秒间隔 → 一次卡住要丢 5 拍。
-        // 取 "两拍" 的长度并夹在 800~2500ms：0.5s→1000、1s→2000、2s→2500。
+        // 取 "两拍" 的长度并夹在 800~2500ms：1s→2000、2s→2500（下限 1 秒见 SetPollInterval）。
         /// <summary>设置页「测试连接」用固定超时（不跟采样节奏）。</summary>
         // 超时的上下限（轮询按间隔缩放，测试连接固定用上限）
         private const int MinHttpTimeoutMs = 800;
@@ -77,7 +222,7 @@ namespace task_monitor
         // 周期跟随全局采样间隔：原来写死 500ms，与界面刷新脱钩 ——
         // 全局 2 秒时白拉 4 倍请求，且速率窗口（半秒）与其它行（2 秒）口径不一致。
         private volatile int _pollMs = 1000;
-        private const int MinPollMs = 250;
+        private const int MinPollMs = 1000;   // 与 SetPollInterval 的 1 秒下限一致（原 250）
         private const int MaxPollMs = 2000;
 
         /// <summary>由 SystemSampler 每拍同步一次：代理流量的采样节奏跟界面一致。</summary>
@@ -108,12 +253,20 @@ namespace task_monitor
 
         // ---- poll-thread state (single-threaded below) ----
         private string _endpointKey;                    // address+"\n"+secret last polled — a change re-baselines
+
+        // ---------- 客户端能力探测（2026-12-08）----------
+        // 有些定制/魔改 mihomo（如「飞鸟加速」）编译时关掉了进程查找：
+        // /connections 能连、能读到域名和流量，但 metadata.process / processPath 恒为空。
+        // 原来这种情况只会每 30 秒记一条「带进程路径 0 条」，用户看到的是"功能坏了"，
+        // 却不知道是"客户端不给"。这里连续判空 3 轮后明确说一次，并给出可用的替代客户端。
+        private int _noProcessStreak;
+        private bool _noProcessHintLogged;
         private readonly Dictionary<string, (long Up, long Down)> _prevConn =
             new Dictionary<string, (long, long)>();     // connection id → last cumulative bytes
         private long _lastOkTicks;                      // Stopwatch timestamp of the previous successful poll (0 = none)
-        private int _failCount;
+        private int _failCount;                         // consecutive failed polls at the current endpoint
         private long _lastFailLogTicks;
-        private long _lastSumLogTicks;                         // consecutive failed polls at the current endpoint
+        private long _lastSumLogTicks;                         // Stopwatch timestamp of the last 30s summary log (0 = none)
         private sealed class PathState
         {
             public string Name;                         // best metadata.process seen so far
@@ -132,10 +285,70 @@ namespace task_monitor
         /// <summary>The endpoint to poll — controller address (host:port, with or without
         /// an http:// prefix; null/empty = off) and API secret (null/empty = none).
         /// Thread-safe (two volatile writes).</summary>
+        /// <summary>探测过 GUI 配置的标记（每进程只探一次，避免每拍读文件）。</summary>
+        private static bool _guiProbed;
+        private static string _guiProbedAddress;
+        private static string _guiProbedSecret;
+
         public void SetEndpoint(string address, string secret)
         {
+            // 必须区分三种状态 ——
+            //   null      = 集成已关闭 → 停止轮询（_apiAddress 置空）
+            //   ""        = 开着但用户没填 → 探测 GUI 配置，读不到用默认
+            //   有值      = 用户手填 → 照用，探测完全不介入
+            // 原来 null 和 "" 都被当成「没填」，导致关掉集成后仍在每秒访问 9090。
+            if (address == null)
+            {
+                _apiAddress = null;
+                _apiSecret = secret;
+                _noProcessStreak = 0;
+                _noProcessHintLogged = false;
+                return;
+            }
+
+            bool userProvided = !string.IsNullOrEmpty(address);
+            if (!userProvided && !_guiProbed)   // 只有「开着但没填」才探测
+            {
+                _guiProbed = true;
+                try
+                {
+                    string probed = ProbeGuiController(out string probedSecret);
+                    if (!string.IsNullOrEmpty(probed))
+                    {
+                        _guiProbedAddress = probed;
+                          // GUI 模板里的 secret 常是**占位符**
+                          // （set-your-secret / your-secret / changeme），而实际内核可能没启用 secret。
+                          // 带占位 secret 反而被拒（401），比空 secret 更糟 —— 这里识别一次（只做一次）。
+                        if (!string.IsNullOrEmpty(probedSecret) && LooksLikePlaceholderSecret(probedSecret))
+                        {
+                            Logger.Info("Clash 集成：GUI 配置里的 secret 看起来是占位符（" + probedSecret
+                                      + "），按空 secret 处理");
+                            probedSecret = null;
+                        }
+                        _guiProbedSecret = probedSecret;
+                    }
+                    else
+                    {
+                        Logger.Info("Clash 集成：未在 GUI 配置里找到 external-controller，沿用默认 "
+                                  + DefaultAddress + "（若你的客户端用命名管道，需在设置里手填 TCP 地址）");
+                    }
+                }
+                catch { /* 输入不合法或客户端未运行 */ }
+            }
+            if (!userProvided)
+            {
+                // 用户没填：优先用 GUI 探测结果，其次用默认值
+                address = !string.IsNullOrEmpty(_guiProbedAddress)
+                    ? _guiProbedAddress
+                    : DefaultAddress;
+                if (string.IsNullOrEmpty(secret)) secret = _guiProbedSecret;
+            }
+
             _apiAddress = address;
             _apiSecret = secret;
+            // 换了地址/密码 = 可能换了客户端，重新做能力探测。
+            _noProcessStreak = 0;
+            _noProcessHintLogged = false;
         }
 
         /// <summary>The latest published per-process proxy rates (never null). One
@@ -175,10 +388,10 @@ namespace task_monitor
         }
 
         /// <summary>字节/秒 → 可读文本（仅用于日志的 TOP3）。</summary>
+        // 原来这里自己写了一遍 B/KB/MB 三档格式化，
+        // 与 NetRateFormatter.Format 重复。改为直接调用统一实现（顺带补上 GB 档）。
         private static string NetRateText(double bps)
-            => bps >= 1048576 ? (bps / 1048576.0).ToString("0.0") + " MB/s"
-             : bps >= 1024 ? (bps / 1024.0).ToString("0.0") + " KB/s"
-             : bps.ToString("0") + " B/s";
+            => NetRateFormatter.Format((long)bps);
 
         private void PollOnce()
         {
@@ -308,6 +521,26 @@ namespace task_monitor
                 if (top3.Length == 0) top3 = " （本轮无增量）";
                 Logger.Info($"Clash 集成：连接 {cur.Count} 条（带进程路径 {withPath} 条），"
                           + $"本轮归并出 {round.Count} 个进程；TOP3:{top3}");
+
+                // 2026-12-08：客户端能力探测。
+                // 有连接但一条都没有 processPath，连续 3 轮就说明"这个客户端不提供进程信息"
+                // 这段探测挂在 30 秒一次的汇总日志里，"3 轮" 约等于 90 秒（不是 3 次轮询 ~3 秒）—— 判断为"客户端能力不行"时这个延迟可接受。
+                // （定制/魔改 mihomo 常把关进程查找编译掉，如飞鸟加速）。
+                // 只在第一次判定时提示一次 —— 不刷屏，但要让人知道为什么没有按进程的行。
+                if (withPath > 0)
+                {
+                    _noProcessStreak = 0;
+                    _noProcessHintLogged = false;   // 换了客户端/内核支持了，允许以后再提示
+                }
+                else if (cur.Count > 0 && !_noProcessHintLogged && ++_noProcessStreak >= 3)
+                {
+                    _noProcessHintLogged = true;
+                    Logger.Info("Clash 集成：该客户端未提供进程信息"
+                              + "（连续 3 轮有连接但 process/processPath 全空）——"
+                              + "按进程的代理流量不可用，只有总速率可用。"
+                              + "常见于定制/魔改 mihomo 内核；换原版内核（Clash Verge Rev、FlClash、"
+                              + "Clash for Windows）或把 find-process-mode 设为 always 即可。");
+                }
             }
 
             _prevConn.Clear();
@@ -317,7 +550,10 @@ namespace task_monitor
             // ride the grace window; nonzero ones refresh their activity stamp.
             // 2026-12-02（实测：播放时上来、缓存完成就消失、补缓存又上来，反复）：
             // 原来无增量的那一拍直接把速率清零 —— 行还在，但速率 0 → 被 TopN 挤出榜单，
-            // 观感就是"行一闪一闪"。改成指数衰减：每拍 ×0.7，停流量后约 5 秒平滑降到底。
+            // 观感就是"行一闪一闪"。改成指数衰减：每拍 ×0.7。
+            // 按拍数算而非秒数 —— 轮询间隔在 1000~2000ms 间变化，同一 ×0.7 在两档之间
+            // 按拍数算而非秒数 —— 轮询间隔在 1000~2000ms 之间
+            // 是另一套量纲，别和这里的衰减混为一谈。
             foreach (var kv in _paths)
             {
                 kv.Value.UpBps *= 0.7;
@@ -401,7 +637,7 @@ namespace task_monitor
         // 留空时按这个顺序探测：9090 = Clash/Mihomo 默认，9097 = Clash Verge Rev，其余为常见备选。
         private static readonly string[] ProbePorts = { "9090", "9097", "9091", "9099", "6170" };
 
-        /// <summary>address 留空则依次试 ProbePorts，命中返回该地址供界面回填。</summary>
+        /// <summary>address 留空则**先读客户端配置**，再依次试 ProbePorts，命中返回该地址供界面回填。</summary>
         public static (bool Ok, string Detail, string Found) TestConnection(string address, string secret)
         {
             if (!string.IsNullOrWhiteSpace(address))
@@ -410,8 +646,27 @@ namespace task_monitor
                 return (one.Ok, one.Detail, null);
             }
 
+            // 留空时**先试客户端配置里读到的地址** ——
+            // 否则会出现「数据读取正常（走探测）但测试连接说未连接」的不一致。
             string lastDetail = "未连接" + Environment.NewLine
                               + "客户端未开启「外部控制 / external-controller」（默认 9090）";
+            string probeSecret = secret;
+            try
+            {
+                string guiAddr = ProbeGuiController(out string guiSecret);
+                if (!string.IsNullOrEmpty(guiAddr))
+                {
+                    // 占位 secret 按空处理（与 SetEndpoint 同规则）
+                    if (!string.IsNullOrEmpty(guiSecret) && LooksLikePlaceholderSecret(guiSecret)) guiSecret = null;
+                    string useSecret = string.IsNullOrEmpty(secret) ? guiSecret : secret;
+                    var gr = TestOne(guiAddr, useSecret, DefaultHttpTimeoutMs);
+                    if (gr.Ok)
+                        return (true, gr.Detail + Environment.NewLine + "（地址来自客户端配置文件）", guiAddr);
+                    if (gr.Detail != null && gr.Detail.IndexOf("无法建立", StringComparison.Ordinal) < 0)
+                        lastDetail = gr.Detail;   // 「能连但认证失败」比「连不上」更有信息量
+                }
+            }
+            catch { /* 单个候选失败，继续试下一个 */ }
             foreach (string port in ProbePorts)
             {
                 string candidate = "127.0.0.1:" + port;

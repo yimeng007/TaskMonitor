@@ -1,3 +1,7 @@
+<!-- ─────────────────────────────────────────────────────────────────────────
+     TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+     上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+     ───────────────────────────────────────────────────────────────────────── -->
 <UserControl x:Class="task_monitor.CpuDetailView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -11,8 +15,15 @@
         <!-- Header: metric icon (same glyph as the settings nav item) + CPU label +
              pin slot (DetailWindow parks its pin toggle here, right of the title,
              centered with it) + big live percent. -->
+        <!-- 头部两列（2026-12-09）：原来是两个 StackPanel 叠在无列定义的 Grid 里，
+             靠 Right 对齐分开摆 —— 百分比位数一变宽就把左侧的标题和图钉挤动。
+             改成 左 * / 右 Auto 两列，互不挤压。五个详情页统一用这个结构。 -->
         <Grid Margin="0,2,0,4">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <ui:FontIcon FontSize="24" VerticalAlignment="Center" Margin="0,0,8,0"
                              Icon="{x:Static ui:FluentSystemIcons.DeveloperBoard_20_Regular}" />
                 <TextBlock Text="CPU" FontSize="22"
@@ -20,8 +31,9 @@
                 <ContentControl x:Name="PinSlotHost" VerticalAlignment="Center" Margin="4,0,0,0" />
             </StackPanel>
             <TextBlock x:Name="CpuHeaderPercentText"
-                       FontSize="22"
-                       HorizontalAlignment="Right" VerticalAlignment="Center" />
+                       Grid.Column="1"
+                       FontSize="22" MinWidth="52" TextAlignment="Right"
+                       VerticalAlignment="Center" />
         </Grid>
 
         <!-- Overall CPU history area chart -->
@@ -81,7 +93,7 @@
                 <Run Text="句柄：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <Run x:Name="HandleValueRun" Text="—" Typography.NumeralAlignment="Tabular" />
             </TextBlock>
-            <!-- 运行时间：复位到 1/3 处起排（2026-11-25 要求回滚右对齐），
+            <!-- 运行时间：复位到 1/3 处起排（2026-11-25 从右对齐改回），
                  保留 2/3 宽度足够放下「123 天 5:21:41」这种长值 -->
             <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" FontSize="12" Margin="0,0,0,8"
                        ToolTip="自上次开机以来的时间">
@@ -95,8 +107,10 @@
                 <Run Text="中断：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <Run x:Name="InterruptValueRun" Text="—" Typography.NumeralAlignment="Tabular" />
             </TextBlock>
+            <!-- 原来这格的 ToolTip 与「中断」完全相同，
+                 但 DPC 读的是 % DPC Time、不是 % Interrupt Time。 -->
             <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" FontSize="12" Margin="0,0,0,8"
-                       ToolTip="CPU 花在硬件中断上的时间占比。驱动或设备异常时这里会升高，而利用率可能看不出问题">
+                       ToolTip="CPU 执行延迟过程调用（DPC）的时间占比。驱动或设备异常时这里会升高，而利用率可能看不出问题">
                 <Run Text="DPC：" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                 <Run x:Name="DpcValueRun" Text="—" Typography.NumeralAlignment="Tabular" />
             </TextBlock>

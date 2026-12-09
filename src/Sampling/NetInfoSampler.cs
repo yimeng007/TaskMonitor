@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -37,7 +42,7 @@ namespace task_monitor
         public long GatewayRttMs = -1;  // ICMP RTT to the default gateway ("本地延迟")
         public long PublicRttMs = -1;   // ICMP RTT to the public probe ("公网延迟")
         // 本次探测失败、显示的是**上一次有效值**时为 true（UI 加 "~" 前缀提示"可能不是最新"）。
-        // 以前一次超时就直接显示 "—"，延迟线看上去忽有忽无（2026-11-16 反馈）。
+        // 以前一次超时就直接显示 "—"，延迟线看上去忽有忽无（2026-11-16 实测）。
         public bool GatewayRttStale;
         public bool PublicRttStale;
         // 延迟是**TCP 握手**量出来的（ICMP 被拦、从未成功过时才启用）→ UI 显示 "≈44 ms"，
@@ -49,7 +54,7 @@ namespace task_monitor
         /// <summary>
         /// 是否显示「换节点后可点刷新」的提示。**条件就是"经代理"**，不看档位 ——
         /// 按档位判断会出现「显示 → 节奏回到 15 秒档后消失 → 8 分钟后又出现」的闪烁
-        /// （2026-11-17 实测反馈），也才会出现「硬等十几分钟才看到」的错觉。
+        /// （2026-11-17 实测），也才会出现「硬等十几分钟才看到」的错觉。
         /// </summary>
         public bool ShowRefreshHint;
 
@@ -70,7 +75,7 @@ namespace task_monitor
         // nearest node and the resolution happens inside Ping.Send, on this background
         // thread (never the taskbar STA). This is the one-line calibration point for
         // the 公网延迟 number.
-        // 公网延迟探测目标（2026-11-29 要求）：**降级链**，而不是死磕一个域名。
+        // 公网延迟探测目标：**降级链**，而不是死磕一个域名。
         // 顺序原则：国内必达 → 国内另一家 CDN（路径不同）→ 纯 IP（绕开"域名解析坏了"）。
         // 补充：挂着代理时也可用境外站点（若代理只对特定域名生效，用国内站更容易命中"真出口延迟"）。
         private static readonly string[] PublicProbeHosts =
@@ -119,7 +124,7 @@ namespace task_monitor
         // 公网 IPv6 的回显端点（2026-11-17 实测扩充，原为 2 个）。
         // 排序原则：**纯 v6 主机优先** —— 它们只监听 v6，不会用 v4 应答（否则 v6 解析器
         // 因「整体必须是 v6 字面量」而丢弃，白等一个超时）；双栈主机放后面兜底。
-        // 括号内为本机实测延迟（强制 -6，全部返回同一个 v6 地址）。
+        // 括号内为实测延迟（强制 -6，全部返回同一个 v6 地址）。
         private static readonly string[] PublicIpV6Endpoints =
         {
             "https://ipv6.icanhazip.com",   // 0.88s 纯 v6
@@ -146,7 +151,7 @@ namespace task_monitor
         private long _geoFetchedAtMs;
 
         private const int PublicIpRefreshMinutes = 10;  // re-lookup cadence on success
-        // **经代理时不能等 10 分钟**（2026-11-16 反馈）：加速器换节点后出口 IP 立刻就变了，
+        // **经代理时不能等 10 分钟**（2026-11-16 实测）：加速器换节点后出口 IP 立刻就变了，
         // 但程序仍按 10 分钟节奏查，点了刷新也只影响「下一次允许查询」的时间戳 ——
         // 用户看到的是「换了节点 IP 不跟」。代理态下改成 15 秒一轮，换节点十几秒内自动跟上。
         //
@@ -231,7 +236,7 @@ namespace task_monitor
             public long RefreshedAtMs;                   // Stopwatch-ms of the query
         }
         private WifiCache _wifiCache;
-        // 2026-11-30 反馈：同一网卡换 WiFi（SSID 变了）名称不变 —— 原来缓存 5 分钟。
+        // 2026-11-30 实测：同一网卡换 WiFi（SSID 变了）名称不变 —— 原来缓存 5 分钟。
         // 缩短到 60 秒；点「刷新」还会强制作废（见 RequestImmediateRefresh）。
         private const long WifiCacheTimeoutMs = 60_000L;
         private long _lastRefreshLogMs;                 // 催探测日志去重（800ms 窗口）
@@ -258,7 +263,7 @@ namespace task_monitor
             NetHealth.InvalidateGatewayCache();     // 网关/DNS 也一起重取（原来要等 300 秒）
             _wifiCache = null;                       // WiFi 详情（SSID）也重查，别拿一分钟前的
             _wifiDetailsRequested = true;
-            // 2026-11-29（实测反馈）：打开面板与点刷新都会催探测，日志连成一片。
+            // 2026-11-29（实测）：打开面板与点刷新都会催探测，日志连成一片。
             //   ① 后面加括号写明来源；② 800ms 内重复请求只记一行（动作照做，只是不重复刷日志）。
             long nowMsReq = Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
             if (nowMsReq - _lastRefreshLogMs >= 800)
@@ -308,10 +313,14 @@ namespace task_monitor
         /// <summary>打断正在进行的公网 IP 查询（退出时用）。可从任意线程安全调用。</summary>
         private void AbortInFlight()
         {
-            try { _reqV4InFlight?.Abort(); } catch { }
-            try { _reqV6InFlight?.Abort(); } catch { }
-            try { _reqGeoInFlight?.Abort(); } catch { }
-            try { _pingInFlight?.Dispose(); } catch { }
+            try { _reqV4InFlight?.Abort(); } catch { /* 网络请求已取消 */ }
+            try { _reqV6InFlight?.Abort(); } catch { /* 网络请求已取消 */ }
+            try { _reqGeoInFlight?.Abort(); } catch { /* 网络请求已取消 */ }
+            // 优先用官方的 SendAsyncCancel（语义明确、
+            // 取消后对象仍可复用）；Dispose 作为兜底 —— 它会关闭 ICMP 句柄，
+            // 虽然也能打断，但之后这个 Ping 实例就废了。
+            try { _pingInFlight?.SendAsyncCancel(); } catch { /* 网络请求已取消 */ }
+            try { _pingInFlight?.Dispose(); } catch { /* 对象可能已释放 */ }
         }
 
         /// <summary>Called from the UI thread when the Network detail panel opens. The next
@@ -351,10 +360,9 @@ namespace task_monitor
             {
                 // 代理活动来源：优先隧道网卡（TUN 模式），否则看系统代理（PAC/HTTP 代理模式）。
                 // 两条路径统计口径都没变 —— 数字仍是物理网卡字节数，这里只是告知用户「经代理」。
-                // 第一遍：隧道网卡（TUN）优先，否则读系统代理。
-                // 拿不到就**立刻用注册表再确认一次** —— 抵掉网卡枚举偶发返回 null 的抖动，
-                // 同时保证「关代理」当拍就能反映（不挂粘滞，用户要的是立刻消失）。
-                ProxyNote = NetSampler.TunnelAdapterName ?? SystemProxyNote() ?? SystemProxyNote(),
+                // 隧道网卡（TUN）优先，否则读系统代理。当拍就算好，保证「关代理」立刻反映（不挂粘滞）。
+                // （原来多写了一次 ?? SystemProxyNote()，第二个永远取不到 —— 已删。）
+                ProxyNote = NetSampler.TunnelAdapterName ?? SystemProxyNote(),
             };
 
             // 提示状态在**建 info 时就算好**：这一拍会被发布两次（早快照 + 探测后快照），
@@ -434,13 +442,13 @@ namespace task_monitor
                 _publicIpNextTryMs = 0;
                 NetHealth.InvalidateGatewayCache();
             }
-            // 2026-11-30（实测反馈）：
+            // 2026-11-30（实测）：
             // 同一块网卡换到另一个网段时适配器 Id 不变，但本地 IP 会变 —— 这里也作废网关缓存。
             if (!string.IsNullOrEmpty(info.LocalIp) && !string.Equals(info.LocalIp, _lastLocalIp, StringComparison.Ordinal))
             {
                 if (_lastLocalIp != null)
                 {
-                    // 2026-12-01（实测反馈）：
+                    // 2026-12-01（实测）：
                     // 换热点/换路由器时适配器 Id 不变、只有本地 IP 变 —— 这里顺带把 WiFi 详情
                     // 缓存也作废，并立刻重查一次，界面无需手动刷新。
                     Logger.Debug(Logger.LogChannel.Net,
@@ -469,7 +477,7 @@ namespace task_monitor
                 // The v6 lookup is skipped entirely without a global v6 address — otherwise
                 // a v4-only machine would eat up to 3 endpoints × HttpTimeoutMs of blocking
                 // on this thread every retry cycle for a value that can never exist.
-                // 2026-12-01（实测反馈）：把"本机有没有全局 v6 地址"
+                // 2026-12-01（实测）：把"本机有没有全局 v6 地址"
                 // 与"v6 查询结果"各记一行 —— 否则分不清是网络没有 v6，还是查询失败。
                 string ip6 = null;
                 if (!hasGlobalV6)
@@ -582,14 +590,14 @@ namespace task_monitor
             info.WifiChannelWidth = wifi.ChannelWidthMHz > 0
                 ? wifi.EightyPlusEighty ? "80+80 MHz" : wifi.ChannelWidthMHz + " MHz"
                 : null;
-            // 2026-12-01（实测反馈）：wlanapi 的 ulRxRate/ulTxRate
+            // 2026-12-01（实测）：wlanapi 的 ulRxRate/ulTxRate
             // 有些驱动填 0 —— 直接覆盖会把 nic.Speed（协商链路速率）抹成 0。为 0 时不覆盖。
             // 2026-12-01：某些驱动在 ulRxRate/ulTxRate 里填的是脏数据（实测出现过
             // 2147 Gbps、0 bps 这种组合）。超过 100 Gbps 或与网卡协商值差 10 倍以上 → 丢弃，
             // 让下面退回 nic.Speed。物理上单条链路的协商速率不可能超过这个量级。
             const long MaxSaneBps = 100_000_000_000L;   // 100 Gbps
             long nicSpeed = 0;
-            try { nicSpeed = nic.Speed; } catch { }
+            try { nicSpeed = nic.Speed; } catch { /* 无线信息暂时不可用 */ }
             bool Sane(long bps) => bps > 0 && bps <= MaxSaneBps
                                    && (nicSpeed <= 0 || bps >= nicSpeed / 10 && bps <= nicSpeed * 10);
 
@@ -602,7 +610,7 @@ namespace task_monitor
             if (info.LinkRxBps <= 0 && info.LinkTxBps <= 0)
             {
                 try { info.LinkRxBps = info.LinkTxBps = nic.Speed; }
-                catch { }
+                catch { /* 无线信息暂不可用 */ }
             }
             return true;
         }
@@ -738,7 +746,7 @@ namespace task_monitor
         private void CloseWlanHandle()
         {
             if (_wlan == IntPtr.Zero) return;
-            try { WlanInterop.WlanCloseHandle(_wlan, IntPtr.Zero); } catch { }
+            try { WlanInterop.WlanCloseHandle(_wlan, IntPtr.Zero); } catch { /* 无线信息暂时不可用 */ }
             _wlan = IntPtr.Zero;
         }
 
@@ -785,19 +793,14 @@ namespace task_monitor
         private int _proxiedStart;
 
         /// <summary>
-        /// 「换节点后可点刷新」提示的当前状态。
-        /// <para>判定原则（2026-11-17 两轮反馈后定）：**开关代理要"立刻"反映**，不能挂粘滞 ——
-        /// 关掉代理后提示还赖着 5 秒，比闪一下更让人困惑。所以改成"二次确认"：
-        /// 第一遍拿不到就立刻用注册表再读一次（很便宜），仍然没有就认定为真关了。</para>
+        /// 「换节点后可点刷新」提示的当前状态。取值就是 <c>info.ProxyNote != null</c>。
+        /// <para>判定原则：**开关代理要"立刻"反映**，不能挂粘滞 ——
+        /// 关掉代理后提示还赖着 5 秒，比闪一下更让人困惑。</para>
+        /// <para>原文档还写「第一遍拿不到就立刻用注册表再读一次」，
+        /// 那次重复调用已在同日删除（详见 ProxyNote 赋值处的注释），本处说明同步更正。</para>
         /// </summary>
         private bool _proxyHintOn;
 
-        /// <summary>
-        /// 探测一次并平滑：成功 → 入窗、取中位数、stale=false；失败 → 沿用上次有效值、stale=true。
-        /// 为什么取中位数而不是平均：ICMP 偶发尖峰（几十 ms）会把平均值拉高，中位数不受影响。
-        /// why keep-last：一次超时就显示 "—" 会让延迟看起来忽有忽无，用户无法判断"是真的差还是探测失败"
-        /// （2026-11-16 反馈）。显示 "~12 ms" 表示"上次测到的值，本次未取到"。
-        /// </summary>
         /// <summary>
         /// 公网延迟探测：先试上次探通的目标（命中率高、少打请求）；不通则按降级链
         /// （baidu → qq → 223.5.5.5）全试，探通即记住；全不通清空记忆。
@@ -831,6 +834,12 @@ namespace task_monitor
             return -1;
         }
 
+        /// <summary>
+        /// 探测一次并平滑：成功 → 入窗、取中位数、stale=false；失败 → 沿用上次有效值、stale=true。
+        /// 为什么取中位数而不是平均：ICMP 偶发尖峰（几十 ms）会把平均值拉高，中位数不受影响。
+        /// why keep-last：一次超时就显示 "—" 会让延迟看起来忽有忽无，用户无法判断"是真的差还是探测失败"
+        /// （2026-11-16 实测）。显示 "~12 ms" 表示"上次测到的值，本次未取到"。
+        /// </summary>
         private long ProbeSmooth(string hostOrAddress,
                                         System.Collections.Generic.Queue<long> ring,
                                         ref long last, out bool stale, out bool viaTcp,
@@ -894,7 +903,7 @@ namespace task_monitor
                     task.ContinueWith(tt =>
                     {
                         var observed = tt.Exception;     // 显式观察，消除“未观察的任务异常”
-                        try { c2.Dispose(); } catch { }
+                        try { c2.Dispose(); } catch { /* 对象可能已释放 */ }
                     }, System.Threading.CancellationToken.None,
                        System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
                        System.Threading.Tasks.TaskScheduler.Default);
@@ -907,7 +916,7 @@ namespace task_monitor
             catch { return -1; }
             finally
             {
-                try { client?.Dispose(); } catch { }
+                try { client?.Dispose(); } catch { /* 对象可能已释放 */ }
             }
         }
 
@@ -932,9 +941,10 @@ namespace task_monitor
         // ── 地区：复用 cip.cc 的「地址 / 运营商」，按 IP 缓存 10 分钟 ──────────────────
         // 只在 IP 变了或缓存过期时查一次；失败一律静默（地区是锦上添花，不能影响 IP 显示）。
         // 响应是键值纯文本（制表符分隔）：
-        //     IP<TAB>: 182.33.158.242
+        //     IP<TAB>: 203.0.113.45
         //     地址<TAB>: 中国 山东
         //     运营商<TAB>: 电信
+        // （IP 为文档示例地址，非真实用户地址）
         private const int GeoCacheMinutes = 10;
         private const int GeoTimeoutMs = 2500;
         /// <summary>地区查询失败后的重试间隔（成功则按 GeoCacheMinutes 缓存）。</summary>
@@ -1040,17 +1050,12 @@ namespace task_monitor
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create(
-                    "https://whois.pconline.com.cn/ipJson.jsp?ip=" + Uri.EscapeDataString(ip) + "&json=true");
-                ConfigureProbeRequest(req, bypassProxy: false);
-                req.Timeout = GeoTimeoutMs;
-                req.ReadWriteTimeout = GeoTimeoutMs;
-                _reqGeoInFlight = req;
-                string body;
-                using (var resp = req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream(),
-                                                     System.Text.Encoding.GetEncoding(936)))
-                    body = reader.ReadToEnd();
+                string body = ReadTextOnce(
+                    "https://whois.pconline.com.cn/ipJson.jsp?ip=" + Uri.EscapeDataString(ip) + "&json=true",
+                    GeoTimeoutMs, bypassProxy: false,
+                    r => _reqGeoInFlight = r,
+                    System.Text.Encoding.GetEncoding(936));
+                if (body == null) return null;
 
                 if (!string.IsNullOrEmpty(JsonValue(body, "err"))) return null;
                 string addr = JsonValue(body, "addr");     // 「<省><市> <运营商>」
@@ -1076,7 +1081,6 @@ namespace task_monitor
                 return ComposeGeoLabel(place, isp);
             }
             catch { return null; }
-            finally { _reqGeoInFlight = null; }
         }
 
         /// <summary>
@@ -1085,6 +1089,44 @@ namespace task_monitor
         /// 但走代理 / 加速器时出口可能是国外（实测 8.8.8.8 → 美国 加利福尼亚州），
         /// 这时必须带国名，否则「加利福尼亚州 · 谷歌公司」看不出在哪个国家。
         /// </summary>
+        /// <summary>
+        /// 「建请求 → 配置 → 登记在途 → 读正文」这一段，五个 Fetch* 原样写了五遍。
+        /// 抽成一个方法，各处只保留「解析」的差异。
+        ///
+        /// <paramref name="register"/> 用于登记 <c>_reqXxxInFlight</c>（退出时 Abort）；
+        /// 传 null 表示不登记（当前没有这种调用，留着以便将来新增）。
+        /// </summary>
+        private string ReadTextOnce(string url, int timeoutMs, bool bypassProxy,
+                                    Action<HttpWebRequest> register,
+                                    System.Text.Encoding encoding = null,
+                                    bool forceDirect = false)
+        {
+            HttpWebRequest req = null;
+            try
+            {
+                req = (HttpWebRequest)WebRequest.Create(url);
+                ConfigureProbeRequest(req, bypassProxy);
+                if (forceDirect) req.Proxy = null;   // v6 端点必须完全不经过代理（见 FetchPublicIpV6）
+                if (timeoutMs > 0)
+                {
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                }
+                register?.Invoke(req);
+                using (var resp = req.GetResponse())
+                using (var reader = encoding == null
+                           ? new StreamReader(resp.GetResponseStream())
+                           : new StreamReader(resp.GetResponseStream(), encoding))
+                    return reader.ReadToEnd();
+            }
+            finally
+            {
+                // 调用方传进来的 register 已经把 req 存进 _reqXxxInFlight；
+                // 这里把登记清掉（原来每个方法的 finally 各写一次）。
+                register?.Invoke(null);
+            }
+        }
+
         private static string ComposeGeoLabel(string place, string isp)
         {
             if (string.IsNullOrEmpty(place)) return null;
@@ -1108,16 +1150,10 @@ namespace task_monitor
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create(
-                    "https://ipwho.is/" + Uri.EscapeDataString(ip) + "?lang=zh-CN");
-                ConfigureProbeRequest(req, bypassProxy: false);
-                req.Timeout = GeoTimeoutMs;
-                req.ReadWriteTimeout = GeoTimeoutMs;
-                _reqGeoInFlight = req;
-                string body;
-                using (var resp = req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream()))
-                    body = reader.ReadToEnd();
+                string body = ReadTextOnce(
+                    "https://ipwho.is/" + Uri.EscapeDataString(ip) + "?lang=zh-CN",
+                    GeoTimeoutMs, bypassProxy: false, r => _reqGeoInFlight = r);
+                if (body == null) return null;
                 if (body.IndexOf("\"success\":false", StringComparison.Ordinal) >= 0) return null;
 
                 string country = JsonValue(body, "country");
@@ -1130,8 +1166,7 @@ namespace task_monitor
                   string isp = MapIsp(JsonValue(body, "isp") ?? JsonValue(body, "org"));
                   return ComposeGeoLabel(place, isp);
             }
-            catch { return null; }
-            finally { _reqGeoInFlight = null; }
+            catch { return null; }   // 在途登记已由 ReadTextOnce 的 finally 清除
         }
 
         // ipwho.is 的 zh-CN 输出是繁体；只覆盖省级与少数高频城市（穷举无意义）。
@@ -1186,15 +1221,11 @@ namespace task_monitor
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create("https://cip.cc/" + Uri.EscapeDataString(ip));
-                req.Timeout = GeoTimeoutMs;
-                req.ReadWriteTimeout = GeoTimeoutMs;
-                req.UserAgent = "task_monitor";
-                _reqGeoInFlight = req;                        // 退出时 Abort 它
-                string body;
-                using (var resp = req.GetResponse())
-                using (var reader = new StreamReader(resp.GetResponseStream()))
-                    body = reader.ReadToEnd();
+                // 原手工设 Timeout 漏了 KeepAlive=false；改走统一入口后
+                // 与 Pconline / IpWhoIs 同构（内含 KeepAlive=false / Pipelined=false / no-cache）。
+                string body = ReadTextOnce("https://cip.cc/" + Uri.EscapeDataString(ip),
+                                           GeoTimeoutMs, bypassProxy: false, r => _reqGeoInFlight = r);
+                if (body == null) return null;
 
                 string addr = ExtractField(body, "地址");
                 string isp = ExtractField(body, "运营商");
@@ -1211,8 +1242,7 @@ namespace task_monitor
                 // 与其他源共用同一套「国名策略」，避免同一 IP 因源不同显示不一致
                 return ComposeGeoLabel(addr, string.IsNullOrWhiteSpace(isp) ? null : isp);
             }
-            catch { return null; }
-            finally { _reqGeoInFlight = null; }
+            catch { return null; }   // 在途登记已由 ReadTextOnce 的 finally 清除
         }
 
         // 从「键 : 值」里取值：cip.cc 用制表符分隔，冒号两侧空格数量不固定。
@@ -1243,19 +1273,13 @@ namespace task_monitor
                 string endpoint = list[(start + k) % list.Length];
                 try
                 {
-                    var req = (HttpWebRequest)WebRequest.Create(endpoint);
-                    ConfigureProbeRequest(req, bypassProxy: false);
-                    _reqV4InFlight = req;            // 退出时 Abort 它
-                    using (var resp = req.GetResponse())
-                    using (var reader = new StreamReader(resp.GetResponseStream()))
-                    {
-                        // The body is the bare address — validate it anyway rather than trust it.
-                        var m = Regex.Match(reader.ReadToEnd(), @"\d{1,3}(?:\.\d{1,3}){3}");
-                        if (m.Success && IPAddress.TryParse(m.Value, out _)) return m.Value;
-                    }
+                    string body = ReadTextOnce(endpoint, 0, bypassProxy: false, r => _reqV4InFlight = r);
+                    if (body == null) continue;
+                    // The body is the bare address — validate it anyway rather than trust it.
+                    var m = Regex.Match(body, @"\d{1,3}(?:\.\d{1,3}){3}");
+                    if (m.Success && IPAddress.TryParse(m.Value, out _)) return m.Value;
                 }
                 catch { /* try the next endpoint */ }
-                finally { _reqV4InFlight = null; }
             }
             return null;
         }
@@ -1269,24 +1293,18 @@ namespace task_monitor
             {
                 try
                 {
-                    var req = (HttpWebRequest)WebRequest.Create(endpoint);
-                    ConfigureProbeRequest(req, bypassProxy: true);   // v6 查询必须直连，见下方说明
                     // v6 查询必须绕开系统代理：HTTP 代理只转发 v4（CONNECT 到 v4 的域名），
                     // 走代理时 v6 端点必然失败 —— 而失败时 _publicIpV6 会保留旧值，
                     // 表现为「公网 IPv6 一直是那个地址，从不更新」。直连 v6 才是它的真实归属。
-                    req.Proxy = null;
-                    _reqV6InFlight = req;                    // 退出时 Abort 它
-                    using (var resp = req.GetResponse())
-                    using (var reader = new StreamReader(resp.GetResponseStream()))
-                    {
-                        string body = reader.ReadToEnd().Trim();
-                        if (IPAddress.TryParse(body, out IPAddress addr)
-                            && addr.AddressFamily == AddressFamily.InterNetworkV6)
-                            return addr.ToString();   // canonical (compressed) form
-                    }
+                    string body = ReadTextOnce(endpoint, 0, bypassProxy: false,
+                                               r => _reqV6InFlight = r, forceDirect: true);
+                    if (body == null) continue;
+                    body = body.Trim();
+                    if (IPAddress.TryParse(body, out IPAddress addr)
+                        && addr.AddressFamily == AddressFamily.InterNetworkV6)
+                        return addr.ToString();   // canonical (compressed) form
                 }
                 catch { /* try the next endpoint */ }
-                finally { _reqV6InFlight = null; }
             }
             return null;
         }

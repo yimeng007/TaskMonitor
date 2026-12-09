@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
@@ -244,8 +249,17 @@ namespace task_monitor
         {
             InitializeComponent();
             // 版本水印（「通用」页底部那行淡字）：用运行时版本号，改版本不必动 XAML。
-            VersionWatermark.Text = "个人修改版 v" + VersionInfo.Current
-                + " · 非上游发布 · 上游 linesoft2/TaskMonitor（Apache-2.0）";
+            //
+            // 2026-12-09（A 方案配套）：「检查更新」已改为只查本分支（yimeng007/TaskMonitor）。
+            // 分三段写，各自说一件事：
+            //   第一段  这是什么版本、基于哪个上游（带版本号）
+            //   第二段  谁维护、更新只在哪发（不写网址，避免淡字里塞链接）
+            //   第三段  想看上游就去「关于」页的最下面，那两个按钮可以跳转
+            VersionWatermark.Text =
+                "个人修改版 v" + VersionInfo.Current
+                + " · 基于上游 linesoft2/TaskMonitor v2026.11.7.1（Apache-2.0）"
+                + "\n非官方发布 · 本版由 yimeng007 维护，更新只在此分支发布"
+                + "\n想看上游原版与致谢：点左下角「关于」，页底可跳转上游仓库与许可";
             _placementChanged = placementChanged;
             _displaySelectionChanged = displaySelectionChanged;
             _autoStartChanged = autoStartChanged;
@@ -474,12 +488,12 @@ namespace task_monitor
         /// WiFi 查询日志（2026-11-29）：设置 → 采样项目 → 网络 → 「WiFi 查询日志」右侧按钮。
         ///
         /// <para>把"程序什么时候查过 WiFi"交给用户自己核对：点一下直接打开 logs 目录，
-        /// 里面 task_monitor-YYYY-MM-DD.log 会记 [WiFi] 请求详情 … 命中缓存 / 调用 wlanapi。
+        /// 里面 **net-YYYY-MM-DD.log** 会记 [WiFi] 请求详情 … 命中缓存 / 调用 wlanapi（日志分频道后这些已改写到 net 频道，注释没跟上）。
         /// 目录用 AppPaths.LogsDir 取 —— 与程序写日志的地方同一来源，不会打开一个空文件夹。</para>
         /// </summary>
         private void OpenLogsButton_Click(object sender, RoutedEventArgs e)
         {
-            // 2026-11-29（用户）：不管覆盖层摆在哪儿，这个按钮都必须能打开**本次运行真正在写**的目录。
+            // 不管覆盖层摆在哪儿，这个按钮都必须能打开**本次运行真正在写**的目录。
             // 所以每次点击都重新解析 AppPaths（与 Logger 同源），而不是缓存路径；
             // 目录不存在就建；建不出来再退回 exe 旁的 logs；最后都用资源管理器打开。
             string dir = null;
@@ -1107,7 +1121,7 @@ namespace task_monitor
         }
 
         /// <summary>
-        /// 多月历史保留月数（下拉 3 / 6 / 12 / 24）。只影响 net_history.json 里留几条，
+        /// 多月历史保留月数（下拉 **3 / 6 / 9 / 12**，上限 12；原注释写 3/6/12/24 与实际不符）。只影响 net_history.json 里留几条，
         /// 与本月/今日的累计无关，所以不跟「网络流量统计」那两个开关一起置灰。
         /// 值取不到（Tag 不是数字）就退回默认 3 个月，绝不传一个 0 进去。
         /// </summary>
@@ -1264,14 +1278,17 @@ namespace task_monitor
             _anchorLocked = thirdParty != null || (!vertical && !centered);
 
             const string when = "系统任务栏在底部（默认）或顶部时生效：开启则按下面的「任务栏位置」摆放，"
-                                + "关闭则固定在任务栏最左端。\n"
+                                + "关闭则固定在任务栏最左端（任务栏左对齐时例外，会贴到托盘侧，见下方锁定提示）。\n"
                                 + "注意：这个开关只决定窗口摆在哪，不控制显示或隐藏（要隐藏请关掉对应采样项，"
                                 + "或右键托盘图标退出）。";
             const string verticalTail = "\n切到左侧或右侧时按下方「竖排任务栏」的规则。";
             string lockedTail = thirdParty != null
                 ? "\n\n已锁定（检测到 " + thirdParty + "）：它会重写任务栏布局，位置固定在「关」（最左端）。"
                   + "想自定义位置请改用悬浮模式。"
-                : "\n\n已锁定（任务栏「左对齐」）：这个开关暂不可用，窗口停在托盘图标左侧（屏幕右边）。";
+                // 左对齐时 NormalizeAnchorForCurrentTaskbar 会强制 OverlayAnchor = 2，
+                // 也就是**一律贴近托盘侧**（左端被开始按钮和任务图标占满，没有空位）。
+                // 所以下面这句说「托盘图标左侧」是对的，别改成「最左端」。
+                : "\n\n已锁定（任务栏「左对齐」）：这个开关暂不可用，窗口贴在托盘图标左侧（屏幕右边）。";
 
             string switchDesc, anchorDesc;
             if (vertical)
@@ -1502,7 +1519,7 @@ namespace task_monitor
 
         private void AnchorLockedHintClose_Click(object sender, RoutedEventArgs e) => HideAnchorLockedHint();
 
-        // ---------- 导出诊断包（2026-11-30 要求）----------
+        // ---------- 导出诊断包 ----------
         // 打包 logs 全部 + settings.yaml + 系统信息.txt → 桌面\TaskMonitor-诊断-时间.zip。
         // 只读本地文件。注意：日志文件正被本进程的写入器打开，必须用 FileShare.ReadWrite 读，
         // 否则 CreateEntryFromFile 会被"文件被占用"拒掉（2026-12-01 实测：zip 里只剩 2 个文件）。
@@ -1576,7 +1593,7 @@ namespace task_monitor
                                 System.IO.Path.GetTempPath(), "tm-settings-" + stamp + ".yaml");
                             System.IO.File.WriteAllText(tmp, text, System.Text.Encoding.UTF8);
                             AddFile(tmp, "settings.yaml");
-                            try { System.IO.File.Delete(tmp); } catch { }
+                            try { System.IO.File.Delete(tmp); } catch { /* 文件可能被占用 */ }
                         }
                         catch (Exception ex)
                         {
@@ -1587,7 +1604,7 @@ namespace task_monitor
 
                     if (logCount == 0) failed.Add("logs 里没有 .log 文件：" + logs);
                 }
-                try { System.IO.File.Delete(infoPath); } catch { }
+                try { System.IO.File.Delete(infoPath); } catch { /* 文件可能被占用 */ }
 
                 long size = new System.IO.FileInfo(zipPath).Length;
                 string sizeText = size < 1024 ? size + " B" : (size / 1024) + " KB";
@@ -1600,7 +1617,7 @@ namespace task_monitor
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe",
                         "/select,\"" + zipPath + "\"") { UseShellExecute = true });
                 }
-                catch { }
+                catch { /* 资源管理器打开失败，文件已经生成好了 */ }
             }
             catch (Exception ex)
             {
@@ -1672,7 +1689,7 @@ namespace task_monitor
 
             if (_anchorLocked && OnLeftSwitch.IsOn)
             {
-                // 拒绝打开：弹回原位 + 说清楚为什么（2026-11-10 要求）
+                // 拒绝打开：弹回原位 + 说清楚为什么
                 _suppressToggle = true;
                 OnLeftSwitch.IsOn = false;
                 _suppressToggle = false;
@@ -2012,12 +2029,12 @@ namespace task_monitor
             }
             finally
             {
-                // 2026-12-01（实测反馈）：结论一行 + 说明一行；
+                // 2026-12-01（实测）：结论一行 + 说明一行；
                 // 失败不再用刺眼的红，改成次要文字色，只有成功才上绿色。
                 string flat = (detail ?? "").Replace(((char)13).ToString(), "");
                 var parts = flat.Split((char)10);
                 ClashTestResult.Text = parts[0];
-                // 2026-12-01（实测反馈）：图标只保留按钮那一个，正文里不再拼 ⓘ。
+                // 2026-12-01（实测）：图标只保留按钮那一个，正文里不再拼 ⓘ。
                 ClashTestResult.Text = parts[0];
                 if (_clashTip != null) _clashTip.IsOpen = false;   // 上一轮的提示先收掉
                 ClashTestResult.ToolTip = detailsLong(detail);

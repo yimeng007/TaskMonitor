@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.ComponentModel;
 using System.Windows;
@@ -42,6 +47,39 @@ namespace task_monitor
         private int _column = -1;
         private bool _dismissed;
         private IDetailView _current;
+
+        // ---------- 视图实例缓存（2026-12-07）----------
+        // 原来每次 ShowColumn 都 new 一个视图，反复切页要反复建控件/展开模板/排版，
+        // 表现为"第一次点卡、后面切顺"。这里把**无一次性状态**的三个视图（CPU/内存/网络）
+        // 缓存起来复用；磁盘与 GPU 带开关/标签状态（DiskDetailView 还依赖 Loaded 只触发一次），
+        // 复用会让状态跨次残留，暂时仍保持每次新建。
+        private readonly IDetailView[] _viewCache = new IDetailView[5];
+
+        private IDetailView CreateView(int column)
+        {
+            // 2026-12-08：边界兜底。switch 的 `_` 分支会把任何越界值静默当成网络页
+            // （column=5 / -1 都不会崩，但显示的是错的页面）。当前调用方只传 0~4，
+            // 属于防御性缺失；这里夹到合法范围，宁可显示 CPU 也不要静默错页。
+            if (column < 0 || column > 4) column = 0;
+
+            bool cacheable = column == 0 || column == 1 || column == 4;   // CPU / 内存 / 网络
+            if (cacheable)
+            {
+                var hit = _viewCache[column];
+                if (hit != null) return hit;
+            }
+
+            IDetailView v = column switch
+            {
+                0 => new CpuDetailView(_dark),
+                1 => new RamDetailView(_dark),
+                2 => new DiskDetailView(_dark),
+                3 => new GpuDetailView(_dark),
+                _ => new NetDetailView(_dark),    // 4
+            };
+            if (cacheable) _viewCache[column] = v;
+            return v;
+        }
 
         internal TaskbarWindow Anchor => _owner;
 
@@ -127,7 +165,13 @@ namespace task_monitor
         /// </summary>
         public void ApplyTheme()
         {
+            bool wasDark = _dark;
             _dark = ThemeManager.Current.ActualApplicationTheme == ApplicationTheme.Dark;
+
+            // 2026-12-07：缓存里的 CPU/内存/网络视图是旧主题造出来的。
+            // 主题真的变了就清空缓存，下次打开按新主题重建（否则前景色仍是旧的）。
+            if (wasDark != _dark)
+                System.Array.Clear(_viewCache, 0, _viewCache.Length);
             // The tints come from the SHARED constants (WindowBackdropInterop) — the floating
             // widget's CARD is painted with the very same values, which is what keeps the
             // widget's background the same colour as this popup's (the widget has no blur of
@@ -183,7 +227,7 @@ namespace task_monitor
             catch (Exception ex)
             {
                 Logger.Warn("启动预热失败（仅首次点击会慢一些，已跳过）", ex);
-                try { PrewarmAbort(); } catch { }
+                try { PrewarmAbort(); } catch { /* 网络请求已取消 */ }
             }
         }
 
@@ -255,7 +299,7 @@ namespace task_monitor
                 _dismissed = true;
                 Close();
             }
-            catch { }
+            catch { /* 窗口可能已关闭 */ }
             _prewarmActive = false;
             _prewarmProbeViews = null;
         }
@@ -282,7 +326,7 @@ namespace task_monitor
             _lastHeight = newHeight;
             if (Math.Abs(delta) < 0.01) return;
             if (_skipNextHeightAnchor) { _skipNextHeightAnchor = false; return; }
-            // 2026-12-01（实测反馈）：把自适应高度的关键状态记一行，
+            // 2026-12-01（实测）：把自适应高度的关键状态记一行，
             // 便于判断是"固定窗不锚定"还是"内容已变矮但底边没跟"。
             Logger.Debug(Logger.LogChannel.Main,
                 $"[自适应] 高度 {_lastHeight - delta:F0}→{newHeight:F0}（{delta:+0;-0}）"
@@ -300,14 +344,7 @@ namespace task_monitor
         {
             if (_owner == null) throw new InvalidOperationException("DetailWindow has no taskbar anchor.");
             _column = column;
-            _current = column switch
-            {
-                0 => new CpuDetailView(_dark),
-                1 => new RamDetailView(_dark),
-                2 => new DiskDetailView(_dark),
-                3 => new GpuDetailView(_dark),
-                _ => new NetDetailView(_dark),    // 4
-            };
+            _current = CreateView(column);
             // Network panel just opened: ask the sampler to refresh Wi-Fi details on its
             // background thread (only if the cache is stale — a hit reuses it with zero wlanapi).
             // wlanapi is location-sensitive, so this is its sole trigger; the idle sampler path
@@ -318,7 +355,7 @@ namespace task_monitor
                 _sampling.RequestWifiDetails();      // WiFi 详情（位置敏感，只在这里触发）
                 _sampling.RequestNetworkRefresh("打开网络面板");   // 公网 IP / 延迟立刻查一次，别让三态行卡在"检测中/网关不通"
             }
-            // 2026-11-29（反馈"CPU 页出现网络峰值文字"）：切页时**先把旧内容摘掉再挂新的**。
+            // 切页时**先把旧内容摘掉再挂新的** —— 否则会看到上一页残留的内容（如 CPU 页冒出网络峰值文字）。
             // 直接替换 Content 时，旧视图的排版结果会在这一帧里残留（窗口是亚克力无背景，
             // 旧文字会透到新页面上），肉眼看起来就是"两个页面的文字串在一起"。
             // 摘掉 + 立即重排，等于让这一帧先清空，再画新内容。
@@ -352,6 +389,14 @@ namespace task_monitor
             UpdateLayout();
             PositionNearTaskbar(column);
             EnsureTopmost();
+
+            // 2026-12-08：切页后立即填一次数据。
+            // 原来这里不刷新，靠下一个采样 tick（0.5~2 秒）才填内容 —— 用户点"磁盘"页后
+            // 会先看到空页或上一次的旧数字。IsVisibleChanged 只在首次 Show 时触发，
+            // 后续切页窗口已可见，覆盖不到。放在 EnsureTopmost 之后是因为此时布局已完成、
+            // 图表控件有实际尺寸（Early refresh 在 ActualWidth=0 时量不出宽度）。
+            Refresh();
+
             // Win10: force one more present now that the window sits at its final on-screen
             // spot — the first frame of a window born offscreen can still be dropped by
             // Win10's DWM (the "blank until the next tick" half of §40; a tick's refresh only

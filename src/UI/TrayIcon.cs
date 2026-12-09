@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Drawing;
 using System.Windows.Forms;
@@ -38,7 +43,7 @@ namespace task_monitor
 
             DrawingIcon icon = null;
             try { icon = DrawingIcon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath); }
-            catch { }
+            catch { /* 图标提取失败，用默认图标 */ }
 
             _icon = new NotifyIcon
             {

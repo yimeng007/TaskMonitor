@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 
@@ -51,7 +56,7 @@ namespace task_monitor
             }
             catch
             {
-                if (_query != IntPtr.Zero) { try { SystemInfo.PdhCloseQuery(_query); } catch { } }
+                if (_query != IntPtr.Zero) { try { SystemInfo.PdhCloseQuery(_query); } catch { /* 预热失败，首次使用时再加载 */ } }
                 _query = IntPtr.Zero;
             }
         }
@@ -63,7 +68,7 @@ namespace task_monitor
             {
                 if (_query != IntPtr.Zero) SystemInfo.PdhCloseQuery(_query);
             }
-            catch { }
+            catch { /* 退出清理，单步失败无副作用 */ }
             _query = IntPtr.Zero;
             _interrupt = IntPtr.Zero;
             _dpc = IntPtr.Zero;

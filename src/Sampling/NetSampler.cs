@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -29,7 +34,7 @@ namespace task_monitor
     /// recovers. Four guards, in order of how often they fire:
     ///   - <see cref="NetworkChange.NetworkAddressChanged"/> → re-baseline immediately
     ///     (cable swapped, WiFi↔Ethernet switch, VPN/TUN up or down);
-    ///   - a <see cref="SuspendGapSeconds"/>-long gap between samples → the machine slept,
+    ///   - a gap longer than the suspend threshold (5s base, or 2x the sample interval) → slept,
     ///     so the old byte counters are meaningless — take a fresh baseline;
     ///   - a negative or implausibly large delta → 32-bit wrap / counter reset / index
     ///     reuse — re-baseline instead of clamping to 0 forever;
@@ -42,18 +47,35 @@ namespace task_monitor
     /// </summary>
     internal sealed class NetSampler
     {
+        /// <summary>界面当前采样间隔（ms）。由 SystemSampler 每拍在调 <see cref="Sample"/>
+        /// 之前写入；休眠判定与异常增量阈值按它自适应。
+        /// 默认 1000 = 与旧行为完全一致。</summary>
+        public int SampleIntervalMs { get; set; } = 1000;
+
         private const int ZeroSpeedReselectSeconds = 30;
         private const int PreferredCheckEveryTicks = 30;   // pinned-adapter return probe cadence
         // How often the cached NetworkInterface instance is re-enumerated for the same Id.
         // Enumeration is expensive (~275ms with many virtual adapters), so this is a slow
         // self-check, not a per-tick cost: the object is allowed to be a minute old.
         private const int NicRefreshEveryTicks = 60;
-        // A gap this long between two samples means the UI thread was suspended (sleep /
-        // hibernate / stalled). Byte deltas across such a gap are not a rate.
-        private const double SuspendGapSeconds = 5.0;
-        // One sample can never carry more than this much, anything above is a counter
-        // wrap/reset or an interface-index reuse rather than real traffic.
-        private const long ImplausibleDeltaBytes = 2L * 1024 * 1024 * 1024;
+        // ---- ----
+        // 原来这两处都是**固定值**，隐含假设「采样间隔恒为 1 秒」；而设置里间隔可调
+        // (250~10000ms)，两者一冲突就出问题：
+        //   · 原 SuspendGapSeconds = 5s 固定：间隔调成 6~10 秒时，每拍 dt 都 > 5s，
+        //     全被判成「休眠唤醒」-> 网络速率**永远显示 0**（日志刷「按休眠唤醒处理」）。
+        //   · ImplausibleDeltaBytes = 2GB：间隔 10s + 2.5G 以上链路时，
+        //     正常的单拍增量会超阈值 -> 判为计数器异常 -> 速率同样恒 0。
+        // 现在改成「速率 x 实际间隔」+「间隔的倍数」，两者都随设置自适应。
+        // 与 NetUsage.TickCapFor 的口径一致。
+
+        /// <summary>两次采样间隔超过「基准 x 倍数」就判为休眠/挂起。
+        /// 基准 5 秒是「1 秒间隔」时代的下限；间隔调大后按 2 倍间隔自适应，
+        /// 保证正常节拍永远落在阈值内。</summary>
+        private const double SuspendGapBaseSeconds = 5.0;
+
+        /// <summary>单拍字节增量的上限按**速率**算：2 GB/s 约 16 Gbps，远超家用链路。
+        /// 超过「速率 x 实际间隔」的增量只可能是计数器重置/适配器索引复用。</summary>
+        private const long ImplausibleRateBytesPerSec = 2L * 1024 * 1024 * 1024;
 
         // Substrings (case-insensitive) that mark an adapter as virtual/loopback/tunnel.
         // Matched against Description first, Name as a fallback — some virtual adapters
@@ -74,7 +96,7 @@ namespace task_monitor
         // 刻意比 VirtualKeywords 窄：Hyper-V / WSL / Docker 不算代理。
         private static readonly string[] TunnelKeywords =
         {
-            // 2026-12-01（实测反馈）：
+            // 2026-12-01（实测）：
             // 关键词一律用**通用名**而不是某个客户端 —— clash / mihomo 覆盖
             // Clash Verge / FlClash / Clash Party / Sparkle / Clash Mi 等（它们的 TUN 网卡
             // 名里都带 Clash 或 Mihomo）；meta 覆盖旧版 Clash.Meta；wintun 覆盖 sing-box/xray 系。
@@ -116,8 +138,9 @@ namespace task_monitor
         private Dictionary<string, long> _lastBytesById = new Dictionary<string, long>();
 
         // Per-second up/down rolling history (oldest→newest) for the detail popup's
-        // bidirectional chart. Mirrors CpuSampler/RamSampler. Cleared on adapter reselect
-        // so the chart never stitches two adapters' counters together.
+        // bidirectional chart. Mirrors CpuSampler/RamSampler.
+        // 2026-11-30 起：切换适配器**不清空**历史 —— 只重置速率基线，曲线连续画下去
+        // （清空会让曲线出现一段空白，看起来像统计断了）。
         private readonly Queue<long> _upHistory = new Queue<long>(MaxHistory);
         private readonly Queue<long> _downHistory = new Queue<long>(MaxHistory);
 
@@ -255,8 +278,6 @@ namespace task_monitor
             return false;
         }
 
-        // A newly selected adapter's byte counters start fresh, so the rolling history is
-        // dropped — carrying it over would mix two adapters' rates into one chart.
         // Re-selecting the SAME adapter (silent reselect landing on the same NIC, or the
         // periodic instance refresh) must NOT reset anything: the counters and the chart
         // are still that adapter's own, and clearing them would show a bogus gap.
@@ -274,7 +295,7 @@ namespace task_monitor
             _selectedNic = nic;
             _hasPrev = false;
             _silentSeconds = 0;
-            // 2026-11-30（实测反馈）：不再清空历史 ——
+            // 2026-11-30（实测）：不再清空历史 ——
             // 换适配器只重新起算速率基线，曲线连续画下去。代价：跨适配器几秒数据相邻，
             // 但比"整块消失又长出来"好。
 
@@ -470,23 +491,36 @@ namespace task_monitor
 
             // 休眠 / 待机 恢复：这一拍和上一拍之间隔了很久，计数器差值不再是「速率」。
             // 重锁基线，这一拍报 0，下一拍恢复正常 —— 比把几小时的流量摊到一次里更接近事实。
-            if (dt > SuspendGapSeconds)
+            // 阈值随采样间隔自适应：间隔 > base/2 时按 2 倍间隔算，
+            // 否则正常节拍会被当成「休眠唤醒」而恒返回 0。
+            double suspendGap = Math.Max(SuspendGapBaseSeconds, SampleIntervalMs / 1000.0 * 2.0);
+            if (dt > suspendGap)
             {
                 _prevBytesRecv = curRecv;
                 _prevBytesSent = curSent;
                 _silentSeconds = 0;
-                Logger.Info(string.Format("[net] 采样间隔 {0:F1}s 超过阈值，按休眠唤醒处理：重锁基线", dt));
+                // 2026-12-08：日志补上「实际间隔 / 当前阈值 / 采样器认为的间隔」——
+                // 排查「间隔调大后网速恒 0」时，只看 dt 分不清是阈值没更新还是真休眠。
+                Logger.Info(string.Format(
+                    "[net] 采样间隔 {0:F1}s 超过阈值 {1:F1}s（SampleIntervalMs={2}），按休眠唤醒处理：重锁基线",
+                    dt, suspendGap, SampleIntervalMs));
                 return (0, 0, _selectedName, _upHistory.ToArray(), _downHistory.ToArray());
             }
 
-            // Per-second rate = byte delta / dt. The underlying MIB_IFROW counters are 32-bit
-            // on net48, so a wrap can produce a negative delta; an interface index reused by
-            // another adapter can produce an absurd jump. Both mean the baseline is void —
-            // re-baseline instead of clamping to 0 (which used to freeze the rate for good).
+            // Per-second rate = byte delta / dt.
+            // 原注释说「net48 的 MIB_IFROW 是 32 位，会回绕」——
+            // 不准确。net48 的 IPv4InterfaceStatistics.BytesReceived 底层是 MIB_IF_ROW2.inOctets
+            // （**UINT64**，Vista 起），返回 long，**不会回绕**。
+            // 负数增量的真实来源是「计数器被重置」：适配器禁用/启用、驱动重载、VPN TUN 重建。
+            // 另一类异常是「接口索引被别的适配器复用」→ 一个荒谬的大跳变。
+            // 两种都意味着基线失效 —— 重锁基线，而不是 clamp 到 0（那会让速率永久冻结）。
             long dRecv = curRecv - _prevBytesRecv;
             long dSent = curSent - _prevBytesSent;
-            if (dRecv < 0 || dSent < 0 ||
-                dRecv > ImplausibleDeltaBytes || dSent > ImplausibleDeltaBytes)
+            // 上限按「速率 x 实际间隔」算（原为固定 2GB）：
+            // 间隔调大后固定值与正常增量会重叠，导致每拍都被判为异常。
+            double capD = ImplausibleRateBytesPerSec * Math.Max(1.0, SampleIntervalMs / 1000.0);
+            long deltaCap = capD > long.MaxValue ? long.MaxValue : (long)capD;
+            if (dRecv < 0 || dSent < 0 || dRecv > deltaCap || dSent > deltaCap)
             {
                 _prevBytesRecv = curRecv;
                 _prevBytesSent = curSent;

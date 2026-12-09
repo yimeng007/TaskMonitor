@@ -1,3 +1,7 @@
+<!-- ─────────────────────────────────────────────────────────────────────────
+     TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+     上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+     ───────────────────────────────────────────────────────────────────────── -->
 <UserControl x:Class="task_monitor.GpuDetailView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -13,8 +17,15 @@
         <!-- Header: metric icon (same glyph as the settings nav item) + GPU label +
              pin slot (DetailWindow parks its pin toggle here, right of the title,
              centered with it) + big live percent (the 显示方式 headline). -->
+        <!-- 头部两列（2026-12-09）：原来是两个元素叠在无列定义的 Grid 里，
+             靠 Right 对齐 —— 百分比位数一变宽就把左侧的标题和图钉挤动。
+             改成 左 * / 右 Auto 两列，互不挤压。五个详情页统一用这个结构。 -->
         <Grid Margin="0,2,0,4">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <ui:FontIcon FontSize="24" VerticalAlignment="Center" Margin="0,0,8,0"
                              Icon="{x:Static ui:FluentSystemIcons.Video_20_Regular}" />
                 <TextBlock Text="GPU" FontSize="22"
@@ -22,8 +33,9 @@
                 <ContentControl x:Name="PinSlotHost" VerticalAlignment="Center" Margin="4,0,0,0" />
             </StackPanel>
             <TextBlock x:Name="GpuHeaderPercentText"
-                       FontSize="22"
-                       HorizontalAlignment="Right" VerticalAlignment="Center" />
+                       Grid.Column="1"
+                       FontSize="22" MinWidth="52" TextAlignment="Right"
+                       VerticalAlignment="Center" />
         </Grid>
 
         <!-- Headline GPU utilization history (per the 显示方式 setting) area chart.

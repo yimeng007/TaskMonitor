@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -13,10 +18,15 @@ namespace task_monitor
     internal static class NetUsage
     {
         /// <summary>
-        /// 单次 tick 允许累加的上限。采样间隔最长 10 s，千兆满载也只有 1.25 GB —— 100 MB 的
-        /// 上限只在时钟跳变 / 系统休眠后一次补算很多个 tick 时才会触发，那种增量本来就是错的。
+        /// 单拍累加上限按**速率**算（不是固定字节数）：
+        /// 固定值会让千兆满速（125 MB/s）的单拍增量超过上限而被整拍丢弃，
+        /// 表现为「高速下载时计数反而停滞」。2 GB/s ≈ 16 Gbps，远超家用链路。
         /// </summary>
-        private const long TickCapBytes = 100L * 1024 * 1024;
+        private const long TickCapBytesPerSec = 2048L * 1024 * 1024;
+
+        /// <summary>单拍上限 = 速率上限 × 实际间隔（至少 1 秒的量，避免间隔为 0 时上限为 0）。</summary>
+        private static long TickCapFor(double intervalMs)
+            => TickCapBytesPerSec * Math.Max(1.0, intervalMs / 1000.0) is var cap ? (long)cap : 0;
 
         private static long _todayUp, _todayDown, _monthUp, _monthDown;
         private static volatile string _todayDate = "";
@@ -29,7 +39,7 @@ namespace task_monitor
         private static List<NetMonthRecord> _history = new List<NetMonthRecord>();
         private static int _keepMonths = NetHistory.DefaultKeepMonths;
 
-        /// <summary>历史保留月数（1~120，默认 12）。App 启动时按 settings.yaml 写入。</summary>
+        /// <summary>历史保留月数（1~12，默认 3）。App 启动时按 settings.yaml 写入。上下限见 NetHistory.MinKeepMonths / MaxKeepMonths，默认值见 DefaultKeepMonths。</summary>
         public static int KeepMonths
         {
             get { return _keepMonths; }
@@ -177,8 +187,9 @@ namespace task_monitor
 
             long up = (long)(upBytesPerSec * (intervalMs / 1000.0));
             long down = (long)(downBytesPerSec * (intervalMs / 1000.0));
-            if (up < 0 || up > TickCapBytes) up = 0;
-            if (down < 0 || down > TickCapBytes) down = 0;
+            long tickCap = TickCapFor(intervalMs);
+            if (up < 0 || up > tickCap) up = 0;
+            if (down < 0 || down > tickCap) down = 0;
             if (up == 0 && down == 0) return;
 
             Interlocked.Add(ref _todayUp, up);

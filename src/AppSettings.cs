@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -422,7 +427,7 @@ namespace task_monitor
         public string NetTodayDate { get; set; }
 
         /// <summary>
-        /// 多月流量历史（`net_history.json`）保留最近几个月，1~120，默认 12。
+        /// 多月流量历史（`net_history.json`）保留最近几个月，1~12，默认 3。
         /// null = 用默认值。超出范围会被 <see cref="NetHistory.NormalizeKeep"/> 夹回去。
         /// 历史本身不进这个文件 —— 它是独立的数据文件，删掉它只丢历史、不动配置。
         /// </summary>
@@ -455,11 +460,28 @@ namespace task_monitor
 
         public static AppSettings Load()
         {
+            // 回收上次被强杀时留下的孤儿 .tmp。
+            // 超过 1 分钟未变动 = 肯定没有写手还在用它（正常写盘是毫秒级）。
+            try
+            {
+                var orphan = FilePath + ".tmp";
+                if (File.Exists(orphan)
+                    && DateTime.Now - File.GetLastWriteTime(orphan) > TimeSpan.FromMinutes(1))
+                {
+                    File.Delete(orphan);
+                    Logger.Info("设置：清理上次异常退出留下的 settings.yaml.tmp");
+                }
+            }
+            catch { /* 孤儿清理失败不影响启动 */ }
             try
             {
                 if (!File.Exists(FilePath)) return new AppSettings { IsNewInstall = true };
                 var deserializer = new DeserializerBuilder()
                     .WithNamingConvention(CamelCaseNamingConvention.Instance)
+                    // 这行是**必须的**（旧版本要能读新版本写的配置），
+                    // 但有一个已接受的代价：新版加的键在旧版里会被**丢弃**，
+                    // 若用户降级回旧版并保存，那些键就永久没了。
+                    // 本项目版本线只增不减（无降级场景），因此接受这个取舍。
                     .IgnoreUnmatchedProperties()   // tolerate keys from newer builds
                     .Build();
                 return deserializer.Deserialize<AppSettings>(File.ReadAllText(FilePath))
@@ -497,7 +519,7 @@ namespace task_monitor
         /// </summary>
         internal void WarmSerializer()
         {
-            try { _serializer.Serialize(this); } catch { }
+            try { _serializer.Serialize(this); } catch { /* 预热失败，首次使用时再加载 */ }
         }
 
         public void Save()
@@ -512,10 +534,22 @@ namespace task_monitor
             long serMs = sw.ElapsedMilliseconds;
             if (yaml == _lastSavedYaml) return;          // 内容没变：不碰磁盘、不记日志
             var tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, yaml);
-            if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
-            else File.Move(tmp, FilePath);
-            _lastSavedYaml = yaml;
+            // 写 tmp 或替换失败时必须把 tmp 清掉 ——
+            // 原来没有 try/catch，磁盘满 / 杀软锁文件 / 只读目录都会留下孤儿 .tmp。
+            // 业界标准做法是「异常路径删 tmp + 启动时回收孤儿」（lightrag / atomicwrites 等）。
+            try
+            {
+                File.WriteAllText(tmp, yaml);
+                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
+                else File.Move(tmp, FilePath);
+                _lastSavedYaml = yaml;
+            }
+            catch
+            {
+                // 异常路径：清掉没换上去的 tmp，磁盘上保持旧快照
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* 落盘失败，保留内存值 */ }
+                throw;
+            }
             // 只在"慢"的时候记：正常写盘 1~2ms，每 30 秒记一条会把日志撑大（2026-11-26 清理）
             long writeMs = sw.ElapsedMilliseconds - serMs;
             if (serMs >= 5 || writeMs >= 5)

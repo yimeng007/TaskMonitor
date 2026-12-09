@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System.Linq;
 using System;
 using System.Collections.Generic;
@@ -30,10 +35,13 @@ namespace task_monitor
         private int _intervalMs = 1000;
         private bool _aggregate = true;   // 汇总开关：true=所有盘合计，false=按选中标签单盘
 
-        // 开关的「运行期记忆」（2026-11-23 要求）： 关掉详情窗再打开 → 保持上次选择；程序退出/重启 → 静态字段随进程消失，自动回到默认「汇总」。 故意不写进 settings.yaml —— 用户要的是「这一轮记得，下次开机重置」，不是长期偏好。
+        // 开关的「运行期记忆」：关掉详情窗再打开 → 保持上次选择；
+        // 程序退出/重启 → 静态字段随进程消失，自动回到默认「汇总」。
+        // 故意不写进 settings.yaml —— 这里要的语义是「本次运行记得，下次开机重置」，
+        // 不是长期偏好。
         private static bool s_aggregateSession = true;
         private bool _aggregateReady;   // 构造完成前忽略 Toggled（否则初始化会把记忆写坏）
-        // 选中的盘号（2026-11-23 要求）：关窗再开要停在刚才那块盘，别自动跳回 C:。
+        // 选中的盘号：关窗再开要停在刚才那块盘，别自动跳回 C:。
         // 与「汇总」开关同策略 —— 只在本次运行内记住，进程退出即重置（-1 = 用第一块）。
         private static int s_diskIndexSession = -1;
         private SystemSnapshot _lastSnapshot;   // 最近一帧：切标签时立刻重画，不等下一秒
@@ -55,7 +63,7 @@ namespace task_monitor
             // 否则 InitializeComponent / IsOn 的初始赋值会触发 Toggled，把记忆写成 true。
             _aggregate = s_aggregateSession;
             // 只在"和 XAML 初值不同"时才赋值：相同则不触发 Toggled、也不会播 thumb 动画
-            //（2026-11-29 实测反馈）
+            //（2026-11-29 实测）
             if (AggregateSwitch.IsOn != _aggregate) AggregateSwitch.IsOn = _aggregate;
             _aggregateReady = true;
 
@@ -88,23 +96,19 @@ namespace task_monitor
                 if (!_aggregate && _hasSnapshot) ApplyHistory(_lastSnapshot);
             };
         
-            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            // 全局跟随提示：把本页所有 ToolTip 换成贴鼠标的浮层（当前 Enabled=false，见 FollowTip）
             FollowTip.Enable(this);
-}
+        }
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
             _intervalMs = s.SampleIntervalMs;
             ChartPercentText.Text = $"{s.DiskPercent:F0}%";   // 图表内百分比（2026-11-24）
 
-            // 外接设备提示（2026-11-24 回滚后恒为 0，行自动隐藏；代码保留，以后要再隐藏直接改回来即可）
-            if (s.DiskExternalHidden > 0)
-            {
-                ExternalDiskRow.Visibility = Visibility.Visible;
-                ExternalDiskRow.Text = $"另有 {s.DiskExternalHidden} 个外接设备未显示"
-                                     + "（USB 桥接多不支持 SMART，单独列出意义不大）";
-            }
-            else ExternalDiskRow.Visibility = Visibility.Collapsed;   // the history tooltip scales tick offsets by it
+            // 外接设备提示行已整体删除 ——
+            // 「隐藏外接盘」方案 2026-11-24 就回滚了（外接盘照旧显示在「外部存储」块里），
+            // 这一行本来就该永远不出现。核验确认 _tip 挂在 DiskHistoryChart 上、与它无关，
+            // 所以 XAML 里的 TextBlock 与这行赋值一起删干净。
             _lastSnapshot = s;
             _hasSnapshot = true;
             ApplyHistory(s);

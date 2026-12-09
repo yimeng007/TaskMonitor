@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -92,7 +97,6 @@ namespace task_monitor
         public double[][] DiskHistories = Array.Empty<double[]>();
         public List<DiskInfo> Disks = new List<DiskInfo>();
         // 被隐藏的外接（USB）设备数量（2026-11-24）
-        public int DiskExternalHidden;
 
         // GPU (per-adapter, Task Manager style — DXCore QueryState deltas; on Win10 the
         // utilization/names may fall back to the per-process PDH engine map, see
@@ -317,7 +321,9 @@ namespace task_monitor
         // call returns. Nothing in the log said WHICH call, so every step is timed here and
         // only a step over the threshold logs — the per-tick path stays silent (gotcha §5),
         // while the next occurrence names the blocking call and its duration.
-        // 超过这个时间就记一条 WARN（默认值；实际按下方分步阈值表取，2026-11-23）
+        // 超过这个时间就记一条（默认值；实际按下方分步阈值表取，2026-11-23）。
+        // 分两档 —— 超过阈值记 DEBUG，超过阈值 **3 倍** 才记 WARN。
+        // 原来注释只写「记一条 WARN」，与实现不符。
         private const int SlowStepMs = 150;
 
         // 分步阈值：每个采样步骤的正常耗时差几十倍，共用一个 150ms 会两头不准 ——
@@ -327,7 +333,10 @@ namespace task_monitor
             new Dictionary<string, int>(StringComparer.Ordinal)
             {
                 ["内存(GlobalMemoryStatusEx)"] = 20,
-                ["CPU(PDH)"] = 100,
+                // 步骤名原为「CPU(PDH)」，但 CpuSampler 实际用的是
+                // GetSystemTimes（整机）+ NtQuerySystemInformation(SystemProcessorPerformanceInformation)
+                // （每核），**不是 PDH** —— 名字会误导排查的人去翻 PDH 计数器。
+                ["CPU(GetSystemTimes)"] = 100,
                 ["系统摘要(注册表/NTQSI)"] = 50,
                 ["内存明细(NTQSI class-2/80)"] = 50,
                 ["网络速率(GetIfTable2)"] = 300,
@@ -358,7 +367,14 @@ namespace task_monitor
             long t0 = Stopwatch.GetTimestamp();
             T result = step();
             long ms = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
-            if (ms >= SlowLimitFor(what) && !InWarmup) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+            int slowLimit = SlowLimitFor(what);
+            if (ms >= slowLimit && !InWarmup)
+            {
+                // 分两档：刚过阈值记 DEBUG（多半是撞上别的进程在读写），
+                // 超过 3 倍才记 WARN —— 那才是真的卡住了整个 tick。
+                if (ms >= (long)slowLimit * 3L) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+                else Logger.Debug($"采样慢步骤：{what} 用时 {ms}ms");
+            }
             return result;
         }
 
@@ -368,14 +384,22 @@ namespace task_monitor
             long t0 = Stopwatch.GetTimestamp();
             step();
             long ms = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
-            if (ms >= SlowLimitFor(what) && !InWarmup) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+            int slowLimit = SlowLimitFor(what);
+            if (ms >= slowLimit && !InWarmup)
+            {
+                // 分两档：刚过阈值记 DEBUG（多半是撞上别的进程在读写），
+                // 超过 3 倍才记 WARN —— 那才是真的卡住了整个 tick。
+                if (ms >= (long)slowLimit * 3L) Logger.Warn($"采样慢步骤：{what} 用时 {ms}ms");
+                else Logger.Debug($"采样慢步骤：{what} 用时 {ms}ms");
+            }
         }
 
         public SystemSnapshot Sample()
         {
 #if VMSTALL
-            // ===== 仅 VM 测试包（-p:DefineConstants=VMSTALL），正式包不含这段 =====
-            // 目的：可控地制造"采样线程停滞"，验证看门狗的「停滞 + 停滞栈」链路（gotcha §43）。
+            // ===== 停滞自检（编译开关 VMSTALL，正式包不含这段）=====
+            // 目的：可控地制造一次「采样线程停滞」，用来验证看门狗的
+            //      「停滞检测 + 停滞栈取证」链路是否真的有效。
             // 触发：exe 目录放一个 stall.flag，下一拍睡 15 秒并删掉它。
             try
             {
@@ -388,7 +412,7 @@ namespace task_monitor
                     Logger.Warn("【VMSTALL】故意停滞结束");
                 }
             }
-            catch { }
+            catch { /* 调试块，异常忽略 */ }
 #endif
             int mask = _enabledMask;         // one volatile read, consistent for the tick
             bool mergeByPath = _mergeByPath; // same — one read; feeds all three per-process samplers
@@ -427,7 +451,7 @@ namespace task_monitor
 
             if (cpuOn)
             {
-                var cpu = Timed("CPU(PDH)", () => _cpu.Sample());
+                var cpu = Timed("CPU(GetSystemTimes)", () => _cpu.Sample());
                 var summary = Timed("系统摘要(注册表/NTQSI)", () => _summary.Sample());
                 if (!cpuPrime)
                 {
@@ -482,6 +506,9 @@ namespace task_monitor
 
             if (netOn)
             {
+                // 把当前采样间隔交给 NetSampler：
+                // 它的休眠判定与异常增量阈值都要按间隔自适应，否则间隔调大后速率恒为 0。
+                _net.SampleIntervalMs = SampleIntervalMs;
                 var (netUp, netDown, netAdapter, netUpHist, netDownHist) = Timed("网络速率(GetIfTable2)", () => _net.Sample(_netAdapterId));
                 // 网络健康（2026-11-24）：丢包/错误累计、TCP 连接数、网关/DNS
                 if (NetHealth.TryReadIpStats(out long discards, out long errors))
@@ -500,11 +527,19 @@ namespace task_monitor
                 // 127.0.0.1:9090 default — and take its latest per-process proxy rates for
                 // the net sampler to append as standalone "Clash"-tagged rows (no dedup
                 // against the SRUM rows).
+                // 这里**不再**把空地址替换成 DefaultAddress ——
+                // 那样 ClashSampler 分不清「用户没填」和「用户明确填了 127.0.0.1:9090」，
+                // 会把用户手填的默认地址也用 GUI 配置里的值覆盖掉。
+                // 三态必须分开传 ——
+                //   null  = 集成关闭（ClashSampler 会停止轮询）
+                //   ""    = 开着但没填（ClashSampler 会探测 GUI 配置）
+                //   有值  = 用户手填（照用，不探测）
                 _clash.SetEndpoint(
-                    !_clashEnabled ? null
-                    : string.IsNullOrWhiteSpace(_clashApiAddress) ? ClashSampler.DefaultAddress
-                    : _clashApiAddress, _clashApiSecret);
-                _clash.SetPollInterval(SampleIntervalMs);   // 代理流量与界面同节奏（2026-12-02）
+                    !_clashEnabled ? null : (_clashApiAddress ?? ""),
+                    _clashApiSecret);
+                // 加 1 秒下限 —— /connections 在连接多时
+                // 响应体可能达几 MB，界面调 500ms 时每秒两次请求会拖住后台轮询线程。
+                _clash.SetPollInterval(Math.Max(1000, SampleIntervalMs));
                 // The network sampler's SRUM records carry only a PID; hand it the walk's
                 // PID→ImageName map so it can name processes (incl. PPL-protected ones it can't
                 // OpenProcess) without enumerating processes itself.
@@ -549,7 +584,6 @@ namespace task_monitor
                     snapshot.DiskPercent = disk.HeadlinePercent;
                     snapshot.DiskHistory = disk.History;
                     snapshot.Disks = disk.Disks;
-                    snapshot.DiskExternalHidden = disk.HiddenExternalCount;
                     snapshot.DiskHistoryIndices = disk.DiskIndices ?? Array.Empty<int>();
                     snapshot.DiskHistories = disk.DiskHistories ?? Array.Empty<double[]>();
                     snapshot.TopDiskProcesses = proc.TopDiskProcesses;

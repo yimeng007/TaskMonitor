@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -42,8 +47,20 @@ namespace task_monitor
     /// </summary>
     public static class UpdateChecker
     {
-        private const string GithubApiLatest = "https://api.github.com/repos/linesoft2/TaskMonitor/releases/latest";
-        private const string GithubReleasesPage = "https://github.com/linesoft2/TaskMonitor/releases/latest";
+        // 检查更新指向「本分支」（yimeng007/TaskMonitor），不是上游。
+        //
+        // 为什么不是上游（2026-12-09 定案）：
+        //   本版是个人修改版（版本号 = 上游版 + .2）。若查上游，
+        //   官方一发新版就提示更新，用户点下载会装成官方原版 ——
+        //   本分支的界面修复、配色改动全部丢失，用户还以为「升级了」。
+        //
+        //   检查更新的语义应该是「我装的这个有没有新版」，
+        //   而不是「我基于的那个有没有新版」。
+        //
+        // 上游动向：用户想看官方有没有新版，自己去 linesoft2/TaskMonitor 看，
+        //          程序不再替他做主。
+        private const string GithubApiLatest = "https://api.github.com/repos/yimeng007/TaskMonitor/releases/latest";
+        private const string GithubReleasesPage = "https://github.com/yimeng007/TaskMonitor/releases/latest";
         private const string CnbLatestReleasePage = "https://cnb.cool/linesoft2/TaskMonitor/-/releases/latest";
         private const string CnbReleasesPage = "https://cnb.cool/linesoft2/TaskMonitor/-/releases";
 
@@ -80,43 +97,70 @@ namespace task_monitor
         }
 
         // 手动「立即检查」：不看开关，结果通过回调报告（"new" / "latest" / "error:…"）。
+        /// <summary>
+        /// 「取最新 tag → 解析版本 → 与当前版本比」这一段，手动查询与启动检查各写了一遍。
+        /// 抽成这个方法，两处只保留「后续动作」的差异。
+        /// </summary>
+        private enum ProbeResult { Error, NotFound, Unparsable, UpToDate, Newer }
+
+        private static ProbeResult ProbeLatest(AppSettings config, out bool github,
+                                               out string source, out string latestTag,
+                                               out Version latest, out Exception error)
+        {
+            // 2026-12-09：本分支的「检查更新」一律走 GitHub（yimeng007/TaskMonitor）。
+            //
+            // CNB 那边只有上游 linesoft2/TaskMonitor，没有本分支的仓库。
+            // 让用户选 CNB 等于把他引到官方版去下载 —— 与本方法的语义相反。
+            // 所以这里固定 github=true，设置里那个「更新源」下拉对本分支不再起作用
+            //（保留控件只为配置兼容，不再影响实际请求）。
+            github = true;
+            source = "github";
+            latestTag = null;
+            latest = null;
+            error = null;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                latestTag = github ? FetchGithubLatestTag() : FetchCnbLatestTag();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+                return ProbeResult.Error;
+            }
+            if (string.IsNullOrEmpty(latestTag)) return ProbeResult.NotFound;
+            if (!Version.TryParse(latestTag.TrimStart('v', 'V'), out latest)) return ProbeResult.Unparsable;
+            return latest <= VersionInfo.CurrentVersion ? ProbeResult.UpToDate : ProbeResult.Newer;
+        }
+
         public static void CheckNowAsync(AppSettings config, Action saveConfig, Action<string> report)
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                bool github = string.Equals(config.UpdateSource, "github", StringComparison.OrdinalIgnoreCase);
-                string source = github ? "github" : "cnb";
-                try
+                ProbeResult r = ProbeLatest(config, out bool github, out string source,
+                                            out string latestTag, out Version latest, out Exception err);
+                switch (r)
                 {
-                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                    string latestTag = github ? FetchGithubLatestTag() : FetchCnbLatestTag();
-                    if (string.IsNullOrEmpty(latestTag))
-                    {
+                    case ProbeResult.Error:
+                        Logger.Warn($"更新检测（手动）：{source} 源访问失败", err);
+                        report?.Invoke("error:" + err.Message);
+                        return;
+                    case ProbeResult.NotFound:
                         report?.Invoke("error:没从 " + source + " 找到版本号（页面结构可能变了）");
                         return;
-                    }
-                    if (!Version.TryParse(latestTag.TrimStart('v', 'V'), out Version latest))
-                    {
+                    case ProbeResult.Unparsable:
                         report?.Invoke("error:版本号「" + latestTag + "」无法解析");
                         return;
-                    }
-                    if (latest <= VersionInfo.CurrentVersion)
-                    {
+                    case ProbeResult.UpToDate:
                         Logger.Info($"更新检测（手动）：已是最新（当前 {VersionInfo.Current}，{source} latest {latestTag}）");
                         report?.Invoke("latest");
                         return;
-                    }
-                    Logger.Info($"更新检测（手动）：发现新版本 {latestTag}（当前 {VersionInfo.Current}，源 {source}）");
-                    var dispatcher = Application.Current?.Dispatcher;
-                    if (dispatcher != null && !dispatcher.HasShutdownStarted)
-                        dispatcher.BeginInvoke(new Action(() => ShowPrompt(config, saveConfig, github, latestTag)));
-                    report?.Invoke("new");
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"更新检测（手动）：{source} 源访问失败", ex);
-                    report?.Invoke("error:" + ex.Message);
-                }
+                Logger.Info($"更新检测（手动）：发现新版本 {latestTag}（当前 {VersionInfo.Current}，源 {source}）");
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher != null && !dispatcher.HasShutdownStarted)
+                    dispatcher.BeginInvoke(new Action(() => ShowPrompt(config, saveConfig, github, latestTag)));
+                report?.Invoke("new");
             });
         }
 
@@ -132,46 +176,35 @@ namespace task_monitor
             // "off means zero traffic" would otherwise quietly leak a request) or the
             // source changed (honor the new one) in the meantime.
             if (config.UpdateCheckEnabled == false) return;
-            bool github = string.Equals(config.UpdateSource, "github", StringComparison.OrdinalIgnoreCase);
-            string source = github ? "github" : "cnb";
-            string latestTag;
-            try
+            // 2026-12-08 复评整改：原来这里自己写了一遍「取 tag → 解析 → 比较」，
+            // 与 CheckNowAsync 重复。改用 ProbeLatest，只保留「失败时是否重试」的差异。
+            ProbeResult r = ProbeLatest(config, out bool github, out string source,
+                                        out string latestTag, out Version latest, out Exception err);
+            switch (r)
             {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                latestTag = github ? FetchGithubLatestTag() : FetchCnbLatestTag();
-            }
-            catch (Exception ex)
-            {
-                // Only an unreachable host earns the retry — see IsNetworkFailure.
-                if (canRetry && IsNetworkFailure(ex))
-                {
-                    Logger.Warn($"更新检测：{source} 源连接失败，{RetryDelay.TotalMinutes:0} 分钟后重试一次", ex);
-                    ScheduleRetry(config, saveConfig);
-                }
-                else
-                {
-                    Logger.Warn($"更新检测：{source} 源读取失败（下次启动重试）", ex);
-                }
-                return;
-            }
-            if (string.IsNullOrEmpty(latestTag))
-            {
-                Logger.Warn($"更新检测：{source} 源未找到版本号（页面结构可能已变化）");
-                return;
-            }
-
-            if (!Version.TryParse(latestTag.TrimStart('v', 'V'), out Version latest))
-            {
-                // A tag we cannot parse is NOT "up to date" — saying so would hide a broken
-                // release scheme (or a scrape that matched something that is not a version)
-                // behind the healthiest-looking line in the log (§5).
-                Logger.Warn($"更新检测：{source} 的 tag「{latestTag}」无法解析为版本号，跳过本次检查");
-                return;
-            }
-            if (latest <= VersionInfo.CurrentVersion)
-            {
-                Logger.Info($"更新检测：已是最新（当前 {VersionInfo.Current}，{source} latest {latestTag}）");
-                return;
+                case ProbeResult.Error:
+                    // 只有连不上主机才值得重试（见 IsNetworkFailure）。
+                    if (canRetry && IsNetworkFailure(err))
+                    {
+                        Logger.Warn($"更新检测：{source} 源连接失败，{RetryDelay.TotalMinutes:0} 分钟后重试一次", err);
+                        ScheduleRetry(config, saveConfig);
+                    }
+                    else
+                    {
+                        Logger.Warn($"更新检测：{source} 源读取失败（下次启动重试）", err);
+                    }
+                    return;
+                case ProbeResult.NotFound:
+                    Logger.Warn($"更新检测：{source} 源未找到版本号（页面结构可能已变化）");
+                    return;
+                case ProbeResult.Unparsable:
+                    // 无法解析的 tag 不等于「已是最新」—— 那样会把发布流程坏掉这件事
+                    // 藏在日志里最健康的一行后面。
+                    Logger.Warn($"更新检测：{source} 的 tag「{latestTag}」无法解析为版本号，跳过本次检查");
+                    return;
+                case ProbeResult.UpToDate:
+                    Logger.Info($"更新检测：已是最新（当前 {VersionInfo.Current}，{source} latest {latestTag}）");
+                    return;
             }
             if (string.Equals(config.IgnoredUpdateVersion, latestTag, StringComparison.OrdinalIgnoreCase))
             {

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Globalization;
 using System.Windows.Data;
@@ -38,7 +43,7 @@ namespace task_monitor
         {
             if (bytes < 0) bytes = 0;
             double b = bytes;
-            if (b >= GB)
+            if (b >= GB - GB * 0.005)   // GB 档同样加半个舍入单位
             {
                 double g = b / GB;
                 if (fixedGb)
@@ -50,8 +55,13 @@ namespace task_monitor
                 if (b >= TB) return $"{b / TB:F2} TB";
                 return $"{g:F2} GB";
             }
-            if (b >= MB) return $"{b / MB:F2} MB";
-            if (b >= KB) return $"{b / KB:F1} KB";
+            // 阈值判断与舍入精度不一致，会让「差 1 字节到下一档」
+            // 的值显示成上一档的满值 —— 例如 1,048,575 字节印成 "1024.0 KB"（量纲已越界）。
+            // 修法：判断时加半个舍入单位，让「会进位到 1024 的值」提前升档。
+            //   1 KB 档精度 0.1  -> 半单位 0.05
+            //   1 MB 档精度 0.01 -> 半单位 0.005
+            if (b >= MB - MB * 0.005) return $"{b / MB:F2} MB";
+            if (b >= KB - KB * 0.05) return $"{b / KB:F1} KB";
             return $"{b:F0} B";
         }
 
@@ -62,9 +72,10 @@ namespace task_monitor
         {
             if (bytesPerSec < 0) bytesPerSec = 0;
             double bps = bytesPerSec;
-            if (bps >= GB) return $"{bps / GB:F2} GB/s";
-            if (bps >= MB) return $"{bps / MB:F2} MB/s";
-            if (bps >= KB) return $"{bps / KB:F1} KB/s";
+            // 同 FormatBytes：判断加半个舍入单位。
+            if (bps >= GB - GB * 0.005) return $"{bps / GB:F2} GB/s";
+            if (bps >= MB - MB * 0.005) return $"{bps / MB:F2} MB/s";
+            if (bps >= KB - KB * 0.05) return $"{bps / KB:F1} KB/s";
             return $"{bps:F0} B/s";
         }
 
@@ -79,10 +90,10 @@ namespace task_monitor
         {
             if (bytesPerSec < 0) bytesPerSec = 0;
             double bps = bytesPerSec;
-            if (bps >= GB) return $"{bps / GB:F1}G";
-            if (bps >= 100 * MB) return $"{bps / MB:F0}M";
-            if (bps >= MB) return $"{bps / MB:F1}M";
-            if (bps >= KB) return $"{bps / KB:F0}K";
+            if (bps >= GB - GB * 0.005) return $"{bps / GB:F1}G";
+            if (bps >= 100 * MB - MB * 0.5) return $"{bps / MB:F0}M";
+            if (bps >= MB - MB * 0.05) return $"{bps / MB:F1}M";
+            if (bps >= KB - KB * 0.5) return $"{bps / KB:F0}K";
             return $"{bps:F0}B";
         }
     }

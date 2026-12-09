@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Threading;
 using System.Threading.Tasks;
@@ -131,7 +136,7 @@ namespace task_monitor
                 if (text.Length > 4000) text = text.Substring(0, 4000) + "\r\n…";
                 MessageBox.Show(text, "TaskMonitor 崩溃", MessageBoxButton.OK, MessageBoxImage.Error);
             }
-            catch { }
+            catch { /* 兜底弹窗也可能失败，只能放弃 */ }
             finally { Volatile.Write(ref _open, 0); }
             return true;
         }

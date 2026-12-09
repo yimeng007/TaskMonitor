@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Windows;
@@ -53,9 +58,9 @@ namespace task_monitor
             ProcessListTip.Attach(GpuProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(GpuProcessList);
         
-            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            // 全局跟随提示：把本页所有 ToolTip 换成贴鼠标的浮层（当前 Enabled=false，见 FollowTip）
             FollowTip.Enable(this);
-}
+        }
 
         void IDetailView.Refresh(SystemSnapshot s)
         {

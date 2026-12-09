@@ -1,3 +1,7 @@
+<!-- ─────────────────────────────────────────────────────────────────────────
+     TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+     上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+     ───────────────────────────────────────────────────────────────────────── -->
 <UserControl x:Class="task_monitor.NetDetailView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -19,8 +23,15 @@
              already fill the column) + live up/down rates stacked top-right (↑ upload over
              ↓ download, mirroring the chart's up-above / down-below layout). Each line
              tinted to its color. -->
+        <!-- 头部两列（2026-12-09）：原来是左侧「网络+图钉+眼睛+刷新」和右侧
+             「↑↓ 两行速率」叠在无列定义的 Grid 里，靠 Right 对齐 —— 速率文字位数
+             一变宽就把左边一排按钮挤动。改成 左 * / 右 Auto 两列。五个详情页统一。 -->
         <Grid Margin="0,2,0,0">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <ui:FontIcon FontSize="24" VerticalAlignment="Center" Margin="0,3,8,0"
                              Icon="{x:Static ui:FluentSystemIcons.Globe_20_Regular}" />
                 <TextBlock Text="网络" FontSize="22"
@@ -55,9 +66,9 @@
                     </ui:FontIcon>
                 </Button>
             </StackPanel>
-            <ikw:SimpleStackPanel HorizontalAlignment="Right" VerticalAlignment="Center">
-                <TextBlock x:Name="NetUpLine" FontSize="14" />
-                <TextBlock x:Name="NetDownLine" FontSize="14" />
+            <ikw:SimpleStackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock x:Name="NetUpLine" FontSize="14" HorizontalAlignment="Right" />
+                <TextBlock x:Name="NetDownLine" FontSize="14" HorizontalAlignment="Right" />
             </ikw:SimpleStackPanel>
         </Grid>
 
@@ -225,7 +236,7 @@
                 </ui:HyperlinkButton>
             </Grid>
 
-            <!-- 2026-11-29（实测反馈）：标签定宽 66，数值从同一 x 起算。
+            <!-- 2026-11-29（实测）：标签定宽 66，数值从同一 x 起算。
                  原来两个 TextBlock 各自「标签+数值」连着写，"本地延迟"4 字、"公网延迟"5 字 →
                  数值起点差一个字宽，加上 "<1 ms" 与 "47 ms" 宽度不同，看起来就是"没对齐"。 -->
             <Grid Grid.Row="4" Grid.Column="0" Margin="0,0,16,8" ToolTip="到默认网关的 ICMP 往返延迟">
@@ -253,8 +264,8 @@
 
                  两行装在同一个 StackPanel 里、14px 的缝挂在**容器**上而不是第一行上：
                  两个开关可以单独关，缝要是挂在「本月」行，关掉本月就只剩今日、缝跟着消失，
-                 上方会紧贴延迟行（2026-11-11 实测指出）。放容器上三种组合都一样；
-                 两个都开时，本月行自带 14px 下边距，两行之间同样有缝（用户要求「同时开也留缝」）。 -->
+                 上方会紧贴延迟行。放容器上三种组合都一样；
+                 两个都开时，本月行自带 14px 下边距，两行之间同样有缝。 -->
             <!-- Row 6（2026-11-24）：丢包 / 错误（自开机累计，分两格避免与连接数挤在一起） -->
             <TextBlock Grid.Row="6" Grid.Column="0" FontSize="12" Margin="0,0,16,8" TextTrimming="CharacterEllipsis"
                        ToolTip="自开机以来累计丢弃的数据包。持续增长说明链路拥塞或驱动/交换机异常">
@@ -303,7 +314,7 @@
                     <Run x:Name="TodayUsageValueRun" Text="—" />
                 </TextBlock>
 
-                <!-- 多月历史（2026-11-12 加）：只列**已经过去的月份**，最多 6 条，一行放不下自动换行。
+                <!-- 多月历史（2026-11-12 加）：只列**已经过去的月份**，最多 12 条（HistoryShownMonths），一行放不下自动换行。
                      当月的数字上面「本月」已经写了，这里再列一遍只会重复。历史不足 2 个月（只有当月）
                      时整行隐藏 —— 空着一条「近几个月：—」比不显示更难看。
                      数据来自与配置同目录的 net_history.json（路径见 AppPaths；NetUsage → NetHistory）。 -->

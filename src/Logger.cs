@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -87,7 +92,7 @@ namespace task_monitor
         {
             lock (_sync)
             {
-                foreach (var w in _writers.Values) { try { w.Dispose(); } catch { } }
+                foreach (var w in _writers.Values) { try { w.Dispose(); } catch { /* 退出清理，单步失败无副作用 */ } }
                 _writers.Clear();
                 _writerDates.Clear();
             }
@@ -137,7 +142,7 @@ namespace task_monitor
         private static void OpenLocked(LogChannel ch, DateTime day)
         {
             if (_writers.TryGetValue(ch, out StreamWriter old) && old != null)
-            { try { old.Dispose(); } catch { } }
+            { try { old.Dispose(); } catch { /* 对象可能已释放 */ } }
             _writers[ch] = new StreamWriter(
                 Path.Combine(_dir, $"{PrefixOf(ch)}-{day:yyyy-MM-dd}.log"), append: true)
             { AutoFlush = true };
@@ -181,7 +186,7 @@ namespace task_monitor
                                   string.Join("\r\n", lines) + "\r\n",
                                   new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
             }
-            catch { }
+            catch { /* 说明文件写入失败，不影响日志 */ }
         }
 
         /// <summary>
@@ -190,7 +195,7 @@ namespace task_monitor
         /// </summary>
         private static void CleanupLocked()
         {
-            try { CleanupDirLocked(_dir); } catch { }
+            try { CleanupDirLocked(_dir); } catch { /* 退出清理，单步失败无副作用 */ }
 
             try
             {
@@ -202,7 +207,7 @@ namespace task_monitor
                     if (n > 0) Debug(LogChannel.Main, $"日志清理：另一个目录也删了 {n} 份旧日志（{other}）");
                 }
             }
-            catch { }
+            catch { /* 退出清理，单步失败无副作用 */ }
         }
 
         /// <summary>与当前目录**不同**的另一个候选日志目录；取不到返回 null。</summary>
@@ -238,7 +243,7 @@ namespace task_monitor
 
                     if (fileDay < oldestKeep) { File.Delete(f); deleted++; }
                 }
-                catch { }
+                catch { /* 退出清理，单步失败无副作用 */ }
             }
             return deleted;
         }

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.IO;
 
@@ -11,7 +16,7 @@ namespace task_monitor
     ///   1. exe 目录**不可写**（例如放在 Program Files）；
     ///   2. exe 单独躺在「随手放」的位置：桌面、下载、临时目录、盘符根目录。
     ///      这些地方放的是「临时拷出来试一下」的 exe，不该在那里生成 settings.yaml / logs ——
-    ///      否则桌面会凭空多出配置和日志文件夹（2026-11-16 反馈）。
+    ///      否则桌面会凭空多出配置和日志文件夹（2026-11-16 实测）。
     ///
     /// 首次切到 LOCALAPPDATA 时会把旧的 settings.yaml / net_history.json **迁移过去**
     /// （只在目标不存在时复制，不删除源文件），避免用户感觉配置丢了。
@@ -45,7 +50,7 @@ namespace task_monitor
             {
                 local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             }
-            catch { }
+            catch { /* 路径探测失败，走默认值 */ }
 
             if (string.IsNullOrEmpty(local))
                 return exeDir ?? ".";          // 极端兜底：连 LOCALAPPDATA 都读不到
@@ -88,7 +93,7 @@ namespace task_monitor
                         return true;
                 }
             }
-            catch { }
+            catch { /* 路径探测失败，走默认值 */ }
             return false;
         }
 

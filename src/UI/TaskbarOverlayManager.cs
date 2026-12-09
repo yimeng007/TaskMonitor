@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -105,16 +110,16 @@ namespace task_monitor
         {
             _stopping = true;
             _started = false;
-            try { _catalogTimer.Stop(); } catch { }
-            try { _reconcileDebounce.Stop(); } catch { }
-            try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+            try { _catalogTimer.Stop(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { _reconcileDebounce.Stop(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { /* 退出清理，单步失败无副作用 */ }
 
             Entry[] entries;
             lock (_sync) entries = _entries.ToArray();
             foreach (var entry in entries)
             {
                 entry.Desired = false;
-                try { entry.Window.RequestStop(); } catch { }
+                try { entry.Window.RequestStop(); } catch { /* 退出清理，单步失败无副作用 */ }
             }
         }
 
@@ -200,8 +205,11 @@ namespace task_monitor
                 }
                 else
                 {
+                    // 原来这里有个 `!_onLeft ? "靠近系统托盘"` 分支，
+                    // 但 SetPlacement 里「开关关闭」必然把 _onLeft 置 true，所以那个分支永远不成立；
+                    // 而且它的文案「靠近系统托盘」与 SetPlacement 的定义（关 = 最左端）相反。
+                    // 删掉该死分支，保留三条真实可能的取值。
                     place = _anchor == 2 ? "任务栏，贴近系统托盘"
-                        : !_onLeft ? "任务栏，靠近系统托盘"
                         : _anchor == 1 ? "任务栏，开始按钮旁"
                         : "任务栏，最左端";
                 }

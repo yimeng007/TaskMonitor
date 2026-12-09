@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Windows;
 using System.Windows.Controls;
@@ -49,9 +54,9 @@ namespace task_monitor
             ProcessListTip.Attach(ProcessList, ProcessTip, ProcessTipDesc, ProcessTipPath);
             ProcessKillMenu.Attach(ProcessList);
         
-            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            // 全局跟随提示：把本页所有 ToolTip 换成贴鼠标的浮层（当前 Enabled=false，见 FollowTip）
             FollowTip.Enable(this);
-}
+        }
 
         void IDetailView.Refresh(SystemSnapshot s)
         {
@@ -84,7 +89,11 @@ namespace task_monitor
             if (s.RamPagefileTotalGb > 0.05)
             {
                 PagefileRow.Visibility = Visibility.Visible;
-                PagefileValueRun.Text = $"{s.RamPagefileUsedGb:F1} / {s.RamPagefileTotalGb:F1} GB";
+                // PagefileUsedGb() 读不到时返回 -1，
+                // 原来直接格式化会显示「-1.0 / 16.0 GB」。改成显示「—」。
+                PagefileValueRun.Text = s.RamPagefileUsedGb < 0
+                    ? $"— / {s.RamPagefileTotalGb:F1} GB"
+                    : $"{s.RamPagefileUsedGb:F1} / {s.RamPagefileTotalGb:F1} GB";
             }
             else PagefileRow.Visibility = Visibility.Collapsed;
 
@@ -104,16 +113,18 @@ namespace task_monitor
             }
             else SpecRow.Visibility = Visibility.Collapsed;
 
-            // Memory composition bar (使用中 | 已修改 | 备用 | 可用). 使用中 here is the bar's
-            // in-use segment = breakdown InUse (which includes modified) minus modified; the
-            // four always sum to total physical. 可用 = available − standby.
+            // 内存组成条（使用中 | 已修改 | 备用 | 可用），四段之和 = 物理总数。
+            // 口径：总数 = 可用 + 备用 + 已修改 + 正在使用；「可用列」= 可用 + 备用。
+            // 故第 ④ 段只能是 free = AvailableBytes − 备用 − 已修改
+            // （2026-12-09：原写法少减 modified，四段之和多算约 0.5GB）。
             CompositionBar.Values = new long[]
             {
                 Math.Max(0, m.InUseBytes - m.ModifiedBytes),
                 m.ModifiedBytes,
                 m.CachedBytes,
-                Math.Max(0, m.AvailableBytes - m.CachedBytes),
+                Math.Max(0, m.AvailableBytes - m.CachedBytes - m.ModifiedBytes),
             };
+
             if (CompositionTip.IsOpen && _compositionTipIndex >= 0)
                 UpdateCompositionTip(_compositionTipIndex);
 
@@ -160,8 +171,17 @@ namespace task_monitor
         {
             var accent = ChartPalette.Accent;
             CompositionBar.InUseColor = accent;
-            // 备用 = near-blank: a very faint accent tint so it barely reads above the 可用 track.
-            CompositionBar.StandbyColor = Color.FromArgb(0x1A, accent.R, accent.G, accent.B);
+
+            // 备用 = 中性灰。与 MemoryCompositionBar.ApplyThemeColors 的值必须一致
+            // （那处会在主题切换时覆盖本处）。灰色让「备用」和「使用中」的蓝色分开，
+            // 同色系透明度的写法看着像一条蓝的深浅变化，分不清两段（2026-12-09）。
+            CompositionBar.StandbyColor = ThemeProbe.IsDark()
+                ? Color.FromArgb(0xFF, 0x5A, 0x5A, 0x5A)
+                : Color.FromArgb(0xFF, 0xD8, 0xD8, 0xD8);
+
+            // 已修改的橙色（2026-12-09）：与控件内部的值一致，避免第一帧闪旧色。
+            CompositionBar.ModifiedColor = Color.FromArgb(0xFF, 0xE8, 0xA3, 0x3D);
+
             var baseLow = (Color?)Application.Current.TryFindResource("SystemBaseLowColor")
                           ?? Color.FromArgb(0x33, 0x00, 0x00, 0x00);
             CompositionBar.TrackColor = Color.FromArgb(0x08, baseLow.R, baseLow.G, baseLow.B);

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Globalization;
 using System.Windows.Data;
@@ -19,9 +24,11 @@ namespace task_monitor
         public static string Format(long bytes)
         {
             if (bytes < 0) bytes = 0;
-            if (bytes >= GB) return $"{bytes / GB:F1} GB";
-            if (bytes >= MB) return $"{bytes / MB:F1} MB";
-            if (bytes >= KB) return $"{bytes / KB:F1} KB";
+            // 与 NetRateFormatter 同口径 —— 判断加半个舍入单位，
+            // 否则 1,048,575 字节会显示成「1024.0 KB」而不是「1.0 MB」。三档都是一位小数，半单位 0.05。
+            if (bytes >= GB - GB * 0.05) return $"{bytes / GB:F1} GB";
+            if (bytes >= MB - MB * 0.05) return $"{bytes / MB:F1} MB";
+            if (bytes >= KB - KB * 0.05) return $"{bytes / KB:F1} KB";
             return $"{bytes} B";
         }
     }

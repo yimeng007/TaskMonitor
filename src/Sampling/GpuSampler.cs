@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -154,15 +159,8 @@ namespace task_monitor
         public double PowerWatts
         {
             get => _powerValid ? _powerWatts : double.NaN;
-            internal set
-            {
-                bool valid = !double.IsNaN(value);
-                if (_powerValid == valid && (!valid || Math.Abs(_powerWatts - value) < 0.05)) return;
-                _powerWatts = valid ? value : 0;
-                _powerValid = valid;
-                Notify(nameof(PowerWatts));
-                Notify(nameof(PowerText));
-            }
+            internal set => SetMeasure(ref _powerWatts, ref _powerValid, value, 0.05,
+                                       nameof(PowerWatts), nameof(PowerText));
         }
         public string PowerText => _powerValid ? $"{_powerWatts:F1} W" : "--";
 
@@ -172,15 +170,8 @@ namespace task_monitor
         public double FanPercent
         {
             get => _fanValid ? _fanPercent : double.NaN;
-            internal set
-            {
-                bool valid = !double.IsNaN(value);
-                if (_fanValid == valid && (!valid || Math.Abs(_fanPercent - value) < 0.5)) return;
-                _fanPercent = valid ? value : 0;
-                _fanValid = valid;
-                Notify(nameof(FanPercent));
-                Notify(nameof(FanText));
-            }
+            internal set => SetMeasure(ref _fanPercent, ref _fanValid, value, 0.5,
+                                       nameof(FanPercent), nameof(FanText));
         }
         public string FanText => _fanValid ? $"{_fanPercent:F0}%" : "--";
 
@@ -189,17 +180,26 @@ namespace task_monitor
         public double MemUtilPercent
         {
             get => _memUtilValid ? _memUtilPercent : double.NaN;
-            internal set
-            {
-                bool valid = !double.IsNaN(value);
-                if (_memUtilValid == valid && (!valid || Math.Abs(_memUtilPercent - value) < 0.5)) return;
-                _memUtilPercent = valid ? value : 0;
-                _memUtilValid = valid;
-                Notify(nameof(MemUtilPercent));
-                Notify(nameof(MemUtilText));
-            }
+            internal set => SetMeasure(ref _memUtilPercent, ref _memUtilValid, value, 0.5,
+                                       nameof(MemUtilPercent), nameof(MemUtilText));
         }
         public string MemUtilText => _memUtilValid ? $"{_memUtilPercent:F0}%" : "--";
+
+        /// <summary>
+        /// 三个「有效标志 + 变化阈值 + 两个通知」的属性写法完全相同，
+        /// 抽成这个方法，各属性只剩一行。
+        /// 语义保持不变：值无效（NaN）时一律记 0 并通知；有效时变化超过阈值才通知。
+        /// </summary>
+        private void SetMeasure(ref double field, ref bool validField, double value,
+                                double threshold, string name, string textName)
+        {
+            bool valid = !double.IsNaN(value);
+            if (validField == valid && (!valid || Math.Abs(field - value) < threshold)) return;
+            field = valid ? value : 0;
+            validField = valid;
+            Notify(name);
+            Notify(textName);
+        }
 
         private void Notify(string propertyName)
             => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
@@ -602,9 +602,12 @@ namespace task_monitor
                 }
                 else
                 {
-                    // 老卡兜底（2026-11-24）：DXCore 温度在 Maxwell/Kepler 上常不支持，
-                    // 退回 NVML（仅 N 卡；A 卡/核显仍显示 --）
-                    if (NvmlInterop.TryReadTemperature(out double nvTemp))
+                    // DXCore 温度在老卡（Maxwell/Kepler）常不支持，退回 NVML。
+                    // NVML 只读**第一块 NVIDIA** 的温度，所以必须先判本行是 N 卡，
+                    // 否则核显/A 卡那一行会显示成 N 卡的温度。
+                    bool thisIsNvidia = entry.Info.Name != null
+                                        && entry.Info.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (thisIsNvidia && NvmlInterop.TryReadTemperature(out double nvTemp))
                     {
                         entry.Info.TemperatureCelsius = (float)nvTemp;
                         entry.Info.TemperatureText = GpuTempText.Format((float)nvTemp, _tempFahrenheit);

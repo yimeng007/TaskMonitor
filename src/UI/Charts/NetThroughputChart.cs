@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -61,7 +66,8 @@ namespace task_monitor
         // **两段式衰减**（同日第二版，用户「你决定」）：单纯等比衰减无法兼顾两端 ——
         // 从 81 MB/s 收到 1 KB/s 是 4.8 个数量级，0.95 要走 218 秒（曲线贴底不可读）；
         // 压到 0.80 虽只要 48 秒，但正常场景（刻度只比窗口高一点）也会每拍掉 20%，成了抽搐。
-        // 所以：① 保底每秒降 5%（平滑）；② 差距大时按差距的 40% 追（快速收敛）；
+        // 所以：① 保底每秒降 5%（平滑）；② 差距大时按差距的 40% 追（快速收敛）。
+        // 原注释另一处写「每拍下降约 3%」，实际是「每秒至少 5%、差距大时更快」。
         // 取更快的那个，再以窗口最大值为地板。落差 4.8 个数量级约 22 秒追平。
         private const double PeakFloorDecayPerSecond = 0.95;   // 保底：每秒至少降 5%
         private const double PeakGapCatchUpPerSecond = 0.40;   // 加速：每秒追平 40% 的剩余差距
@@ -296,7 +302,8 @@ namespace task_monitor
             // download peak. Up and down usually differ by orders of magnitude, so a shared
             // scale would flatten the smaller one — each gets its own auto-scale instead.
             // The ceiling is the DECAYING peak maintained by OnUpValuesChanged/OnDownValuesChanged
-            // (rises instantly, falls ~3% per sample), not the raw window max — see the field notes.
+            // (rises instantly, falls >=5% per second — two-stage: 5% floor or catch 40% of the gap,
+            //  whichever is faster), not the raw window max — see the field notes.
             double upMax = _upPeak;
             double downMax = _downPeak;
             double upScale = upMax > 0 ? upMax : 1;     // fallback to 1 → flat line on centerline
@@ -325,7 +332,7 @@ namespace task_monitor
         private void DrawScaleLabel(DrawingContext dc, double h, double peak, bool up, double pixelsPerDip)
         {
             // 2026-11-24：数值过百时去掉小数 —— 原来 "395.8 KB/s" 这类长串在 360px 宽度下
-            // 会和右侧的实时速率标签挤在一起（反馈"数字位数过长"）。
+            // 会和右侧的实时速率标签挤在一起（数字位数一长就重叠）。
             string text = (up ? "↑ 峰值 " : "↓ 峰值 ") + FormatPeak(peak);
             const double size = 10;
             var typeface = new Typeface(SystemFonts.MessageFontFamily,

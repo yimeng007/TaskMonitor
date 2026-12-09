@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -103,11 +108,22 @@ namespace task_monitor
                     // 序列化器只建一次（2026-11-26）：每次 new 都要重建类型元数据，实测占几毫秒
                     lock (SerLock) Ser.WriteObject(stream, file);
                 }
-                if (File.Exists(path)) File.Replace(tmp, path, null);
+                // 目标文件可能被杀毒软件或索引服务短暂占用 → 放弃本次，下次再写
+                // （每 30 秒保存一次，内存里的数据不会丢；不在界面线程上等待）
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null); }
+                    catch (IOException)
+                    {
+                        return;   // 保留 tmp，下一次保存会覆盖
+                    }
+                }
                 else File.Move(tmp, path);
             }
             catch (Exception ex)
             {
+                // 失败时清掉残留的 .tmp（2026-12-08，与 AppSettings.Save 同策略）
+                try { string t2 = path + ".tmp"; if (File.Exists(t2)) File.Delete(t2); } catch { /* 落盘失败，保留内存值 */ }
                 Logger.Warn($"流量历史写入失败: {ex.GetType().Name} {ex.Message}");
             }
         }

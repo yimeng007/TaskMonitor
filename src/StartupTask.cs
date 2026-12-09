@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -96,13 +101,20 @@ namespace task_monitor
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <!-- 顺序必须按 schema：Repetition → Enabled → UserId → Delay，否则 schtasks 拒绝 -->
+      <!-- 按官方 schema 调整了元素顺序 ——
+           Enabled 已移到 Repetition **之前**（原来是 Repetition 在前）。
+           官方 schema（learn.microsoft.com/windows/win32/taskschd/
+           taskschedulerschema-logontrigger-triggergroup-element）规定的顺序：
+             StartBoundary -> EndBoundary -> Enabled -> Repetition
+             -> ExecutionTimeLimit -> UserId -> Delay
+           实测：原顺序 schtasks 也接受（解析宽容），改成官方顺序更稳妥。
+           启动时会自动重写任务，所以已有用户的任务下次启动即同步。 -->
+      <Enabled>true</Enabled>
       <!-- 每 10 分钟重复：漏启动或崩溃后最多 10 分钟自愈；重复启动时带看门狗参数，
            检测到已有实例就静默退出，不弹界面。 -->
       <Repetition>
         <Interval>PT10M</Interval>
       </Repetition>
-      <Enabled>true</Enabled>
       <UserId>{userSid}</UserId>
       <!-- 10 秒延迟：手动注销再登录时，登录触发有时在会话初始化完成前就触发而被静默跳过 -->
       <Delay>PT10S</Delay>
@@ -171,7 +183,7 @@ namespace task_monitor
         }
 
         /// <summary>当前 exe 是否跑在临时位置（压缩包临时解压目录 / %TEMP% / 回收站）。
-        /// 绑自启等于把「下次开机失效」写死进去（2026-11-16 实测被指到 Tempðzip$Temp 下）。</summary>
+        /// 绑自启等于把「下次开机失效」写死进去（2026-11-16 实测被指到 Temp\zip$Temp 下）。</summary>
         public static bool IsRunningFromTransientLocation()
         {
             try
@@ -189,7 +201,7 @@ namespace task_monitor
             {
                 var p = Path.GetFullPath(path).ToLowerInvariant();
                 string temp = null;
-                try { temp = Path.GetTempPath().TrimEnd('\\').ToLowerInvariant(); } catch { }
+                try { temp = Path.GetTempPath().TrimEnd('\\').ToLowerInvariant(); } catch { /* 路径探测失败，走默认值 */ }
                 if (!string.IsNullOrEmpty(temp) && p.StartsWith(temp + "\\")) return true;
 
                 foreach (var marker in new[] { "\\temp\\", "\\tmp\\", "$temp\\", "\\recycle.bin\\", "\\windows\\temp\\" })

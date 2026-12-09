@@ -1,3 +1,7 @@
+<!-- ─────────────────────────────────────────────────────────────────────────
+     TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+     上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+     ───────────────────────────────────────────────────────────────────────── -->
 <!-- TextOptions.TextFormattingMode="Display"：设置页是长列表（外观页 77 个卡片、约 3000px 高），
      滚动时 Ideal 模式每帧都要重新做字形 shaping，是滚轮大幅滚动掉帧的主要来源之一。
      Display 用 GDI 兼容度量，滚动明显更顺，小字号也更清晰；代价是字宽略有差异，
@@ -112,7 +116,7 @@
 
              OpenPaneLength 显式定死 240：库默认是 320，而这栏里只有「通用/外观/采样项目」
              这种两三个字的短词，320 会留下近 100 px 的空档，内容卡片被推得老远
-             （2026-11-11 反馈「往左移、调合理大小」）。240 刚好容纳图标 + 4 个字 + 边距。 -->
+             240 刚好容纳图标 + 4 个字 + 边距。 -->
         <!-- 导航栏给显式底色：窗口走 Mica，首帧材质没合成时会露出黑底（左侧一条黑闪过）。 -->
         <ui:NavigationView x:Name="NavView"
                            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
@@ -199,26 +203,30 @@
                         </ui:SettingsCard>
 
                         <!-- 检查更新: takes effect on the NEXT startup (the check runs once per
-                             launch); off also disables the 更新源 picker inside. -->
-                        <!-- 2026-12-02（用户）：这里查的是**上游原版**，不是本修改版 ——
-                             不写清楚，用户看到提示会装回上游、丢掉本版的修复。 -->
+                             launch); off also disables the 立即检查 row inside. -->
+                        <!-- 2026-12-09（A 方案）：检查的是**本分支**（yimeng007/TaskMonitor），
+                             不再查上游 linesoft2 —— 查上游会把用户引去装官方原版，
+                             本分支的界面修复全部丢失。上游动向请自己去看上游仓库。 -->
                         <ui:SettingsExpander Header="检查更新"
                                              IsExpanded="True"
-                                             Description="启动时检测上游原版（linesoft2）是否有新版本；本修改版的新版请到本仓 Releases 查看。"
+                                             Description="检测本修改版（yimeng007/TaskMonitor）是否有新版。上游官方版本请自行查看 linesoft2/TaskMonitor。"
                                              Margin="0,0,0,4">
                             <ui:SettingsExpander.HeaderIcon>
                                 <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.ArrowSync_20_Regular}" />
                             </ui:SettingsExpander.HeaderIcon>
                             <ui:ToggleSwitch x:Name="UpdateCheckSwitch" Toggled="UpdateCheckSwitch_Toggled" />
                             <ui:SettingsExpander.Items>
-                                <ui:SettingsCard Header="更新源">
+                                <!-- 2026-12-09（A 方案）：本分支只有 GitHub 一个源，
+                                     下拉保留但不可见 —— 代码里仍引用它（SelectedIndex / IsEnabled），
+                                     删控件会编译失败，隐藏是最小改动。 -->
+                                <ui:SettingsCard Header="更新源" Visibility="Collapsed">
                                     <ComboBox x:Name="UpdateSourceCombo" MinWidth="140" SelectionChanged="UpdateSourceCombo_SelectionChanged">
                                         <ComboBoxItem Content="CNB" />
                                         <ComboBoxItem Content="GitHub" />
                                     </ComboBox>
                                 </ui:SettingsCard>
                                 <ui:SettingsCard Header="立即检查"
-                                                 Description="不必等下次启动，现在就去问一次（不看上面的开关）。查的同样是上面选的那个源。">
+                                                 Description="不必等下次启动，现在就去问一次（不看上面的开关）。">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock x:Name="UpdateCheckResultText" FontSize="12"
                                                    VerticalAlignment="Center" Margin="0,0,10,0"
@@ -410,8 +418,16 @@
                             <ui:SettingsCard.HeaderIcon>
                                 <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.Delete_20_Regular}" />
                             </ui:SettingsCard.HeaderIcon>
+                            <!-- ChromeButtonStyle 是给 28×28 图标按钮的，
+                                 直接套在文字按钮上会让「打开卸载程序」六个字被裁。
+                                 这里覆盖 MinWidth / Height / Padding，与上面「修复指向」按钮同一做法。 -->
                             <Button x:Name="ThirdPartyUninstallButton"
                                     Content="打开卸载程序"
+                                    MinWidth="118"
+                                    Height="30"
+                                    Padding="12,5"
+                                    HorizontalContentAlignment="Center"
+                                    ToolTip="打开该工具的卸载程序（不会静默卸载，卸载动作仍由你确认）"
                                     Click="ThirdPartyUninstall_Click"
                                     Margin="0,0,2,0"
                                     Style="{StaticResource ChromeButtonStyle}" />
@@ -473,7 +489,7 @@
                             <ui:ToggleSwitch x:Name="ShowSeparatorsSwitch" Toggled="ShowSeparatorsSwitch_Toggled" />
                         </ui:SettingsCard>
                         <!-- 已用走势 + 曲线颜色：曲线颜色只有开了走势才有意义，索性折进同一个分组
-                             （2026-11-12 反馈「这个是否再折叠」）。默认收起，展开才看到色板。 -->
+                             默认收起，展开才看到色板。 -->
                         <ui:SettingsExpander Header="已用走势"
                                              IsExpanded="False"
                                              Description="在每个采样项目背后画出最近 20 个采样点的已用率曲线：最旧在左、最新在右，随采样自动向左滚动。时长＝20 × 采样间隔（1 秒间隔时为 20 秒）。展开可改曲线颜色。"
@@ -757,8 +773,10 @@
                             <ui:SettingsExpander.Items>
                                 <!-- Same 显示方式 pair as 磁盘's, but the GPU default is 最高利用率
                                      (Task Manager's sidebar rule). -->
+                                <!-- 原说明写「详情窗的曲线另由 汇总/单盘 控制」，
+                                     但那是磁盘页的开关，GPU 页没有它。 -->
                                 <ui:SettingsCard Header="显示方式"
-                                                  Description="任务栏与悬浮窗上的 GPU 数字取哪一个；详情窗的曲线另由「汇总 / 单盘」控制">
+                                                  Description="任务栏与悬浮窗上的 GPU 数字取哪一个；详情窗的曲线也用这一项，下方标签只切换单卡明细">
                                     <ComboBox x:Name="GpuDisplayCombo" MinWidth="140" SelectionChanged="GpuDisplayCombo_SelectionChanged">
                                         <ComboBoxItem Content="所有 GPU 平均" />
                                         <ComboBoxItem Content="最高利用率（默认）" />
@@ -848,7 +866,7 @@
                                             <TextBlock x:Name="ClashTestResult" VerticalAlignment="Center"
                                                        Margin="10,0,0,0" FontSize="12" MaxWidth="240"
                                                        TextWrapping="Wrap" />
-                                            <!-- 2026-12-01（实测反馈）：
+                                            <!-- 2026-12-01（实测）：
                                                  只有存在详细说明时才出现，点一下也能展开。 -->
                                             <Button x:Name="ClashTestInfoButton" Visibility="Collapsed"
                                                     Margin="4,0,0,0" Padding="4,0" MinWidth="0"

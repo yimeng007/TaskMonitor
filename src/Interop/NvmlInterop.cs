@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -5,8 +10,8 @@ using System.Text;
 namespace task_monitor
 {
     /// <summary>
-    /// NVML（NVIDIA Management Library）最小封装：只为读**功耗**。
-    ///
+    /// NVML（NVIDIA Management Library）最小封装：读 **功耗 / 风扇转速 / 显存利用率 / 温度**。
+
     /// 为什么用 NVML：DXCore / PDH 都不提供功耗，而 nvml.dll 随 N 卡驱动装在
     /// System32，不需要随程序打包。取不到就返回 false —— 详情页显示 "--"，
     /// 对 A 卡 / 核显 / 未装驱动的机器完全无害（加载失败只发生一次）。

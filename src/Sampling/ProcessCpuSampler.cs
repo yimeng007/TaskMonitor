@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -135,8 +140,19 @@ namespace task_monitor
             // Snapshot every walked PID's kernel ImageName for the network sampler. Free
             // (Parse already read it), and covers PPL-protected/system processes whose path
             // the network sampler can't OpenProcess — the whole point of sharing the walk.
+            //
+            // 把本拍的活跃 PID 交给路径缓存，
+            // 供「缓存满了时只淘汰已不存在的进程」使用。
+            // 只在**缓存快满时**才建这个集合 —— 否则每拍都 new 一个
+            // HashSet 纯属浪费（绝大多数时候缓存远没满）。
+            bool needAlive = ProcessPathCache.IsFull;   // 满之前顺手判一次
+            List<int> alivePids = needAlive ? new List<int>(entries.Count) : null;
             foreach (var e in entries)
+            {
                 sample.PidToName[e.Pid] = e.Name;
+                alivePids?.Add(e.Pid);
+            }
+            if (alivePids != null) ProcessPathCache.MarkAlive(alivePids);
 
             // Sum every process's cycle delta (Idle included) → the whole-machine cycle budget.
             ulong totalCycles = 0;

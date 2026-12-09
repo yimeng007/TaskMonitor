@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -111,8 +116,8 @@ namespace task_monitor
         {
             var thread = _thread;
             if (thread == null) return;
-            try { if (_threadId != 0) PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { }
-            try { if (!thread.Join(200)) Logger.Debug("鼠标钩子线程未及时退出（后台线程，随进程结束）"); } catch { }
+            try { if (_threadId != 0) PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { if (!thread.Join(200)) Logger.Debug("鼠标钩子线程未及时退出（后台线程，随进程结束）"); } catch { /* 退出清理，单步失败无副作用 */ }
             try { if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook); } catch { }   // 兜底
             _hook = IntPtr.Zero;
             _proc = null;
@@ -148,7 +153,7 @@ namespace task_monitor
 
             if (_hook != IntPtr.Zero)
             {
-                try { UnhookWindowsHookEx(_hook); } catch { }
+                try { UnhookWindowsHookEx(_hook); } catch { /* 钩子可能已卸载 */ }
                 _hook = IntPtr.Zero;
             }
         }

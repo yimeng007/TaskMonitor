@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -157,7 +162,9 @@ namespace task_monitor
 
         // ---------- 空闲内存回收 ----------
         /// <summary>
-        /// 事件点上的内存回收：压缩式 GC + 把工作集还给系统。
+        /// 事件点上的内存回收：**非阻塞、非压缩** GC + 把工作集还给系统。
+        ///
+        /// 注意：调用参数是 `compacting: false`（**不压缩**），减的是 WorkingSet 不是 Private 字节。
         /// 只在"预热完成 / 最后一个窗口关闭 / 引导关闭"这类事件点调用，**不挂定时器**。
         /// 两条硬规矩（都来自实测崩溃）：
         /// ① 两次之间至少隔 <see cref="TrimMinIntervalMs"/> —— 连续开关详情窗曾因此频繁强制 GC；
@@ -172,9 +179,9 @@ namespace task_monitor
             CrashTrace.NoteTrim();
 
             Logger.Info($"空闲内存回收（{reason ?? "常规"}）：GC 间隔限流 {TrimMinIntervalMs}ms，距上次 {(gap < 0 ? "首次" : gap + "ms")}");
-            // 压缩式：普通 GC 会留空洞，Private 字节降不下来。
             // 2026-11-25：改到线程池、非阻塞收集 —— 原来 blocking+compacting 在 UI 线程，
             // 启动后（详情预热 / 关窗）会顿一下；回收效果几乎一样，界面不再卡。
+            // 注意：现在是 compacting: false（不压缩），减的是 WorkingSet 不是 Private 字节。
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: false);
@@ -196,7 +203,7 @@ namespace task_monitor
         private static void TrimWorkingSet()
         {
             try { SetProcessWorkingSetSize(GetCurrentProcess(), (IntPtr)(-1), (IntPtr)(-1)); }
-            catch { }
+            catch { /* 属性设置失败可忽略 */ }
         }
         private static long _lastTrimTick;
 

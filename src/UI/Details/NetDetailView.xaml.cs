@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -60,7 +65,7 @@ namespace task_monitor
         private readonly long _openedAtMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
                                           / System.Diagnostics.Stopwatch.Frequency;
 
-        // 2026-11-29（用户问"三态和刷新联动吗"）：点刷新后让状态行先显示"正在检测…"约 2.5 秒，
+        // 点刷新后让状态行先显示"正在检测…"约 2.5 秒，
         // 再回到真实判定 —— 否则用户在"在线"状态下点刷新，界面毫无变化，会以为按钮没生效。
         private long _refreshRequestedAtMs = long.MinValue / 2;
 
@@ -81,9 +86,9 @@ namespace task_monitor
             BandGrid.LayoutUpdated += (_, _) => UpdateConnTrimBoundary();
 
         
-            // 全局跟随提示（2026-11-24）：把本页所有 ToolTip 换成贴鼠标的浮层
+            // 全局跟随提示：把本页所有 ToolTip 换成贴鼠标的浮层（当前 Enabled=false，见 FollowTip）
             FollowTip.Enable(this);
-}
+        }
 
         // 连接 spans both columns, so without a cap it would ellipsize at the window edge,
         // UNDER the 速率 cell — and with a plain column cap it would ellipsize at the
@@ -151,7 +156,8 @@ namespace task_monitor
 
             // 本月 / 今日累计流量：NetUsage 在采样线程里累加，这里只读（Interlocked）。
             // 全零说明还没跑满一个 tick 或刚归零，显示 "—" 而不是 "0 B"，避免误以为统计坏了。
-            // 两行各自受设置里的开关控制（默认都显示）。
+            // 两行各自受设置里的开关控制（**默认都关闭**；
+            // 原注释写「默认都显示」，实际 NetUsage.ShowMonth / ShowToday 初值都是 false）。
             UsageCell.Visibility = NetUsage.ShowMonth ? Visibility.Visible : Visibility.Collapsed;
             TodayUsageCell.Visibility = NetUsage.ShowToday ? Visibility.Visible : Visibility.Collapsed;
             // 本月 / 今日 都关时，整块（含 9 + 6 的外边距）一起收掉 ——
@@ -163,7 +169,7 @@ namespace task_monitor
             if (NetUsage.ShowToday)
                 TodayUsageValueRun.Text = FormatUsage(NetUsage.TodayTotalBytes, NetUsage.TodayUpBytes, NetUsage.TodayDownBytes);
 
-            // 往月历史：只列已经过去的月份（当月上面已经有了），最多 6 条；不足一条就整行隐藏。
+            // 往月历史：只列已经过去的月份（当月上面已经有了），最多 HistoryShownMonths = 12 条（原注释写 6 条）；不足一条就整行隐藏。
             RefreshMonthHistory();
 
             // 60-tick history, null-padded during warm-up (same shape as CPU/RAM history).
@@ -176,7 +182,7 @@ namespace task_monitor
             string connText = BuildConnText(info);
             ConnValueRun.Text = connText;
             SetCell(StdCell, StdValueRun, info.WifiStandard);
-            // 标准格悬停：说明这一代是什么（保留 802.11n 这类协议名，2026-12-01 要求）。
+            // 标准格悬停：说明这一代是什么（保留 802.11n 这类协议名）。
             string stdTip = BuildStdTip(info.WifiStandard);
             if (!Equals(StdCell.ToolTip, stdTip)) StdCell.ToolTip = stdTip;
             string bandText = BandAndWidth(info);
@@ -189,8 +195,8 @@ namespace task_monitor
             }
             SetCell(BandCell, BandValueRun, bandText);
             RateValueRun.Text = FormatLinkRate(info.LinkRxBps, info.LinkTxBps) ?? "—";
-            // 悬停显示"当前值 + 实时流量"（2026-12-01）：原来提示里只有静态说明，
-            // 想知道此刻跑多少还得自己算。值变才重设，避免每秒重建字符串。
+            // 悬停显示链路规格的数值本身（实时流量在右上角 ↑↓，这里不重复 —— 见 BuildLinkTip 的说明）。
+            // 值变才重设，避免每秒重建字符串。
             string rateTip = BuildLinkTip(info, s);
             if (!Equals(RateCell.ToolTip, rateTip)) RateCell.ToolTip = rateTip;
             string bandTip = BuildBandTip(info, s);
@@ -223,7 +229,7 @@ namespace task_monitor
             DnsValueRun.ToolTip = dnsSameAsGateway
                 ? "DNS 就是网关（路由器兼做 DNS 转发）；想改进解析速度可自行指定公共 DNS"
                 : null;
-            // 悬停提示分段（2026-11-30 实测反馈）：每项一行。
+            // 悬停提示分段（2026-11-30 实测）：每项一行。
             ConnCell.ToolTip = BuildConnTip(info, connText, s.NetAdapterName);
             // LocalIp falls back to a global v6 address when the adapter has no v4 — the
             // label says which one it's showing (公网 IPv4 is always v4: its endpoints are).
@@ -231,7 +237,7 @@ namespace task_monitor
             SetIpButton(LocalIpButton, info.LocalIp);
             // 刚点过「立即重查」的 12 秒内，采样器可能先给一次空值（正在拉取）——
             // 此时**不要抹掉已显示的 IP**，否则用户看到的是「点了刷新 → 先消失 → 再出现」
-            // （2026-11-16 反馈）。窗口过后恢复正常（真的失效仍然会显示 —）。
+            // （2026-11-16 实测）。窗口过后恢复正常（真的失效仍然会显示 —）。
             bool refreshing = DateTime.UtcNow < _ipRefreshGraceUntil;
             if (!(refreshing && string.IsNullOrEmpty(info.PublicIp) && PublicIpButton.Tag is string))
                 SetIpButton(PublicIpButton, info.PublicIp);
@@ -267,7 +273,7 @@ namespace task_monitor
             // 只有 v6 按钮的 tooltip 回显全文 —— 它是唯一会省略号裁剪的那个。
             // v6 走直连（代理只转发 v4 的 TCP），所以经代理时它是本机真实地址；
             // tooltip 只陈述事实，不说「不随代理变化」那种会引起误解的话，
-            // 而在标签上直接标出「直连」——否则用户会以为程序算错了（2026-11-17 反馈）。
+            // 而在标签上直接标出「直连」——否则会被当成程序算错了。
             PublicIpV6Label.Text = string.IsNullOrEmpty(info.ProxyNote) ? "公网 IPv6：" : "公网 IPv6（直连）：";
             SetIpButton(PublicIpV6Button, info.PublicIpV6, echoAddress: true,
                         note: string.IsNullOrEmpty(info.ProxyNote) ? null : "本机宽带的 IPv6 地址，直连不经代理");
@@ -394,7 +400,7 @@ namespace task_monitor
 
 
         // Rx/Tx shown as one number when they match (the common case), else 接收/发送.
-        /// <summary>「链路」悬停提示：只给数值本身（实时流量在右上角 ↑↓，不重复）。</summary>
+        /// <summary>「链路」悬停提示：只给链路规格的数值本身（实时流量在右上角 ↑↓，这里不重复）。</summary>
         private static string BuildLinkTip(NetInfo info, SystemSnapshot s)
         {
             string link = FormatLinkRate(info.LinkRxBps, info.LinkTxBps);
@@ -405,7 +411,7 @@ namespace task_monitor
         }
 
         /// <summary>「频段」悬停提示：给"格子的完整原文（不截断）+ 一句说明"，
-        /// 不再逐项重复标签（2026-12-01 实测反馈）。</summary>
+        /// 不再逐项重复标签（2026-12-01 实测）。</summary>
         private static string BuildBandTip(NetInfo info, SystemSnapshot s)
         {
             string full = BandAndWidth(info);
@@ -478,7 +484,7 @@ namespace task_monitor
 
         // 连点节流：上游是公共 what-is-my-ip 服务，3 秒内多点几次只是多打几次接口。
         // **按钮不置灰** —— 置灰让用户"硬等"，但刷新本来就是"我想立刻看到"的动作；
-        // 用「图标转一圈」代替禁用，既给了反馈，又不会挡住手（2026-11-16 反馈）。
+        // 用「图标转一圈」代替禁用，既给了反馈，又不会挡住手（2026-11-16 实测）。
         private DateTime _ipRefreshCooldownUntil = DateTime.MinValue;
 
         /// <summary>

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +22,16 @@ namespace task_monitor
     ///   **Follow**：贴鼠标右下 14px 跟随 —— 图表气泡用的就是这种，文字行上会晃，已判定不好用。
     ///
     /// 全局关闭：<see cref="Enabled"/> = false → 完全回到系统 ToolTip。
+    ///
+    /// ⚠ **重新启用前必须先处理这两件事**：
+    ///   ① <b>闭包捕获的是 Loaded 当时的提示文字</b>（见底部 Loaded 处理）——
+    ///      之后控件 ToolTip 变了，自绘浮层仍显示旧文字；
+    ///      NetDetailView 的连接数 / IP / 地区 / 状态都是每秒变动的，会一直显示旧值。
+    ///      Loaded 之后才挂上 ToolTip 的元素也接管不到。修法：显示时读最新的 ToolTip。
+    ///   ② <b>前景/背景/边框画刷只在第一次创建 Popup 时解析一次</b>——
+    ///      切换明暗主题后，已存在的 Popup 会保留旧配色。修法：改用随主题更新的资源引用，
+    ///      或在主题变化时重建 Popup。
+    ///   把 Enabled 直接改成 true 会同时暴露这两个问题，不要那样做。
     /// </summary>
     internal static class FollowTip
     {

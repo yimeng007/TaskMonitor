@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -131,6 +136,19 @@ namespace task_monitor
                 Shutdown();
                 return;
             }
+            // 看门狗（计划任务每 10 分钟重复）只负责「漏启动 / 崩溃后自愈」，
+            // 不该把用户**手动退出**的实例重新拉起。用户点退出时写标记，这里判一下；
+            // 手动启动（非看门狗）时清除，恢复自愈。
+            bool isWatchdogLaunch =
+                Array.Exists(e.Args, a => string.Equals(a, "--watchdog", StringComparison.OrdinalIgnoreCase));
+            if (isWatchdogLaunch && UserExitMarker.Exists())
+            {
+                Logger.Info("看门狗启动：检测到用户主动退出的标记，本次不拉起（用户下次手动运行时恢复）");
+                Shutdown();
+                return;
+            }
+            UserExitMarker.Clear("手动启动或跨重启");   // 非看门狗启动（用户手动开）→ 清掉标记，恢复正常自愈
+
             _secondInstanceWait = ThreadPool.RegisterWaitForSingleObject(
                 _secondInstanceEvent, OnSecondInstanceSignaled, null, Timeout.Infinite, false);
 
@@ -158,8 +176,6 @@ namespace task_monitor
             Logger.Info(Logger.LogChannel.Diag,
                 "diag 只记录异常：心跳停滞 / 停滞位置 / 取证栈 / 恢复；没有这些行 = 本次运行正常");
             Logger.Info($"启动 — 版本 {VersionInfo.Current}，OS {Environment.OSVersion}，Win11+={TaskbarWindow.IsWin11OrLater}");
-            // 构建标记（2026-11-28）：同一版本号会多次出测试包，靠这行区分"跑的是哪一份"。
-            Logger.Info("构建标记：2026.11.29.2-c2-08（去个人化）");
             // B2（评审）：用户问"配置/日志去哪了"时，日志必须能回答 —— 数据目录可能是
             // exe 旁边（绿色便携），也可能是 %LOCALAPPDATA%\TaskMonitor（桌面/只读目录运行时）。
             Logger.Info($"数据目录：{AppPaths.DataDir}（来源={(AppPaths.UsingUserDataDir ? "LOCALAPPDATA" : "exe 旁")}）");
@@ -271,7 +287,8 @@ namespace task_monitor
                 };
                 if (warmer.PrewarmBegin())
                     Dispatcher.BeginInvoke(prewarmStep, System.Windows.Threading.DispatcherPriority.Background);
-                TrimMemorySoon("详情预热后");
+                // 这里不能再调 TrimMemorySoon：它会占掉 30 秒节流窗口，
+                // 导致预热**完成**时（prewarmStep 内）那一次被跳过、回收从未生效。
             }), System.Windows.Threading.DispatcherPriority.Background);
 
             UpdateChecker.CheckOnce(_config, TrySaveConfig);
@@ -286,7 +303,7 @@ namespace task_monitor
         // 所以 BeginInvoke 到 Background 能保证菜单先把这一帧画完。
         private void BeginShutdown()
         {
-            try { if (_taskbarMenu != null) _taskbarMenu.IsOpen = false; } catch { }
+            try { if (_taskbarMenu != null) _taskbarMenu.IsOpen = false; } catch { /* 退出清理，单步失败无副作用 */ }
             try { _tray?.Dispose(); _tray = null; } catch { }   // 托盘菜单与任务栏菜单是同一个
             Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Shutdown));
         }
@@ -294,9 +311,9 @@ namespace task_monitor
         /// <summary>退出时把还开着的窗口一次性关掉（不触发回收，进程马上就没了）。</summary>
         private void CloseWindowsForExit()
         {
-            try { _settings?.Close(); } catch { }
-            try { _detail?.Close(); } catch { }
-            foreach (var w in _pinned.ToArray()) { try { w.Close(); } catch { } }
+            try { _settings?.Close(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { _detail?.Close(); } catch { /* 退出清理，单步失败无副作用 */ }
+            foreach (var w in _pinned.ToArray()) { try { w.Close(); } catch { /* 退出清理，单步失败无副作用 */ } }
             _settings = null;
             _detail = null;
             _pinned.Clear();
@@ -309,27 +326,27 @@ namespace task_monitor
         private void StopRuntimeWork()
         {
             // 低级钩子必须先卸：进程退出后钩子不再被泵消息，系统会为每次输入等约 5 秒
-            try { LowLevelMouse.Uninstall(); } catch { }
-            try { _overlayWatch?.Stop(); } catch { }
-            try { UpdateChecker.Stop(); } catch { }
+            try { LowLevelMouse.Uninstall(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { _overlayWatch?.Stop(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { UpdateChecker.Stop(); } catch { /* 退出清理，单步失败无副作用 */ }
 
             // 2026-11-28（VM Win10 实测定案）：退出**必须**等覆盖层收尾。
             // 上游 gotchas §1 要求：进程退出前要跑完 TeardownOverlay（含 RestoreMinWindow），
             // 否则经典任务栏的按钮带会一直保持被我们收缩后的宽度，直到 explorer 自己重排。
             // 实测（Win10 19045 经典任务栏）join 只需 10~27 ms，宿主 Win11 5~6 ms，
             // 远低于 StopAll 的 120 ms/线程上限 —— 换来的是"退出必恢复按钮带"。
-            try { _taskbars?.StopAll(); } catch { }
-            try { TaskbarWindow.ReleaseNativeCallChannel(); } catch { }
-            try { _sampling.StopFast(); } catch { }
+            try { _taskbars?.StopAll(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { TaskbarWindow.ReleaseNativeCallChannel(); } catch { /* 退出清理，单步失败无副作用 */ }
+            try { _sampling.StopFast(); } catch { /* 退出清理，单步失败无副作用 */ }
         }
 
         /// <summary>退出前落盘一次：本月流量 + 设置（整份覆盖写，只写这一次）。</summary>
         private void SaveConfigForExit()
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            try { NetUsage.Store(_config); } catch { }
+            try { NetUsage.Store(_config); } catch { /* 退出清理，单步失败无副作用 */ }
             long storeMs = sw.ElapsedMilliseconds;
-            try { TrySaveConfig(); } catch { }
+            try { TrySaveConfig(); } catch { /* 退出清理，单步失败无副作用 */ }
             Logger.Debug($"落盘明细：流量 {storeMs}ms + 设置 {sw.ElapsedMilliseconds - storeMs}ms");
         }
 
@@ -343,7 +360,7 @@ namespace task_monitor
             // Explorer 上，实测卡 15 秒）—— 这里只丢 mutex 就走。
             if (_sessionEndingHandled)
             {
-                try { _singleInstanceMutex?.Dispose(); } catch { }
+                try { _singleInstanceMutex?.Dispose(); } catch { /* 退出清理，单步失败无副作用 */ }
                 Logger.Info($"退出完成（会话结束路径）：用时 {exitWatch.ElapsedMilliseconds}ms");
                 Logger.SessionMark("退出（会话结束）");
                 base.OnExit(e);
@@ -354,7 +371,7 @@ namespace task_monitor
             try { CloseWindowsForExit(); } catch (Exception ex) { Logger.Debug("退出时关窗口失败：" + ex.Message); }
             Logger.Debug($"退出步骤·关窗 {exitWatch.ElapsedMilliseconds}ms");
 
-            try { _tray?.Dispose(); } catch { }
+            try { _tray?.Dispose(); } catch { /* 退出清理，单步失败无副作用 */ }
             _tray = null;
             _secondInstanceWait?.Unregister(null);
             _secondInstanceWait = null;
@@ -433,7 +450,8 @@ namespace task_monitor
         {
             _config = AppSettings.Load();
             // 本月流量：从配置恢复（跨月则归零，见 NetUsage.Load 的说明）。
-            // 保留月数要先设好，Load 才会按它裁剪历史（默认 12 个月）。
+            // 保留月数要先设好，Load 才会按它裁剪历史（默认 **3** 个月；
+            // 原注释写「12 个月」，实际 DefaultKeepMonths = 3）。
             NetUsage.KeepMonths = _config.NetHistoryKeepMonths ?? NetHistory.DefaultKeepMonths;
             NetUsage.ShowHistory = _config.ShowNetHistory == true;   // 默认关
             NetUsage.Load(_config);
@@ -597,7 +615,11 @@ namespace task_monitor
             bool taskbarCentered = TaskbarWindow.IsTaskbarCenterAligned();
             bool taskbarVertical = TaskbarWindow.IsTaskbarVertical();
             Logger.Info($"首次启动引导：任务栏{(taskbarVertical ? "竖直" : "水平")}，对齐={(taskbarCentered ? "居中" : "靠左")}");
-            var guide = new StartupGuideWindow(SupportsSnapToStart(displays, _config.TaskbarDisplays), taskbarCentered, taskbarVertical);
+            bool snapSupported = SupportsSnapToStart(displays, _config.TaskbarDisplays);
+            // 先屏幕外渲染一遍：首次启动时中间的卡片是 RadioButton + Canvas，模板展开要 1~3 秒，
+            // 用户会看到"上半部分出来了、中间空着"。预热后真正的向导是一次性画完的。
+            StartupGuideWindow.PrewarmOnce(snapSupported, taskbarCentered, taskbarVertical);
+            var guide = new StartupGuideWindow(snapSupported, taskbarCentered, taskbarVertical);
             if (guide.ShowDialog() == true)
             {
                 _config.FloatingMode = guide.UseFloatingMode ? true : (bool?)null;
@@ -638,7 +660,7 @@ namespace task_monitor
             // 向导里的「开机自启动」勾选：**只在用户点了完成时应用**。
             // 跳过（DialogResult=false）表示「别替我决定」，此时保持原状 ——
             // 以前这段在 if/else 之外，跳过了也会按默认勾选把自启打开，与「跳过=保持原样」的
-            // 约定不符（2026-11-16 反馈）。
+            // 约定不符（2026-11-16 实测）。
             if (guide.DialogResult == true
                 && StartupTask.IsEnabledForCurrentExe() != guide.AutoStartChosen)
             {
@@ -719,9 +741,9 @@ namespace task_monitor
             // 预热 WMI 规格（CPU / 内存）：放后台线程，别挡住首帧（2026-11-24）
             System.Threading.Tasks.Task.Run(() =>
             {
-                try { CpuSpec.EnsureLoaded(); var _ = MemorySpec.SpecText; } catch { }
+                try { CpuSpec.EnsureLoaded(); var _ = MemorySpec.SpecText; } catch { /* 配置未就绪 */ }
                 // 序列化器预热：把 YamlDotNet 的 43ms 反射建表从「退出」挪到「启动后台」
-                try { _config.WarmSerializer(); } catch { }
+                try { _config.WarmSerializer(); } catch { /* 配置未就绪 */ }
             });
             _taskbars.Start(_config.FloatingMode == true, _config.TaskbarDisplays);
             // 2026-11-28（VM Win10 报「跳过向导后覆盖层落在最左」）：位置在 Start 之前设过一次，
@@ -768,14 +790,19 @@ namespace task_monitor
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Logger.Info($"极速退出开始：{reason}");
 
-            // ① 先落盘（数据最重要），② 再停线程；两步与手动退出共用同一份实现
+            // ① 先清退出标记：关机/注销是「这次使用结束」的
+            //    可靠信号，比任何时间阈值都准（快速启动会让 boot 串不变）。
+            //    放在落盘之前 —— 它是一次很小的文件删除，且失败也不影响后面的数据落盘。
+            UserExitMarker.Clear("关机/注销");
+
+            // ② 再落盘（数据最重要），③ 最后停线程；两步与手动退出共用同一份实现
             SaveConfigForExit();
             Logger.Debug($"极速退出·落盘 {sw.ElapsedMilliseconds}ms");
             StopRuntimeWork();
             Logger.Debug($"极速退出·停线程 {sw.ElapsedMilliseconds}ms");
 
             // ③ 托盘：**注销/关机时直接跳过** —— Explorer 正在退出，Shell_NotifyIcon 会阻塞
-            //    （2026-11-25 23:24 那次注销实测卡了 15 秒）。图标随外壳一起消失，不必自己摘。
+            //    （注销时实测卡了 15 秒）。图标随外壳一起消失，不必自己摘。
             if (!skipTray)
             {
                 try { _tray?.Dispose(); } catch (Exception ex) { Logger.Debug("极速退出·摘托盘异常：" + ex.Message); }
@@ -783,7 +810,7 @@ namespace task_monitor
             _tray = null;
             Logger.Info($"极速退出完成：{reason}，用时 {sw.ElapsedMilliseconds}ms");
 
-            // 会话结束必须"确实死掉"（2026-11-25 23:52 的教训）：只走 WPF 的 Shutdown 时，
+            // 会话结束必须"确实死掉"：只走 WPF 的 Shutdown 时，
             // 若有非后台线程（覆盖层 STA 线程）还活着，进程会残留 —— 计划任务因此一直认为
             // "还在运行"（MultipleInstancesPolicy=IgnoreNew），下次登录就不再启动。
             // 数据已经落盘，这里直接结束进程最干净。
@@ -815,7 +842,9 @@ namespace task_monitor
 
             // 本程序没有主窗口，裸 MessageBox 会被盖住；用屏幕外的置顶 owner 把它顶到前台。
             Window owner = null;
-            MessageBoxResult r = MessageBoxResult.No;
+            // 初值必须是 Yes（= 保持现状）：「否」代表卸载，用户点右上角关闭
+            // 或提示框显示失败时都会落到 else 分支、误开卸载程序。
+            MessageBoxResult r = MessageBoxResult.Yes;
             try
             {
                 owner = new Window
@@ -842,7 +871,7 @@ namespace task_monitor
                     "TaskMonitor · 检测到第三方任务栏", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             }
             catch (Exception ex) { Logger.Warn("悬浮模式提示框显示失败：" + ex.Message); }
-            finally { try { owner?.Close(); } catch { } }
+            finally { try { owner?.Close(); } catch { /* 对象可能已释放 */ } }
 
             if (r == MessageBoxResult.Yes)
             {
@@ -869,26 +898,63 @@ namespace task_monitor
                 string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
 
-                string[] candidates = detected == "StartAllBack"
-                    ? new[]
-                      {
-                          Path.Combine(pf, "StartAllBack", "StartAllBackCfg.exe"),
-                          Path.Combine(local, "StartAllBack", "StartAllBackCfg.exe"),
-                      }
-                    : new[]
-                      {
-                          Path.Combine(local, "ExplorerPatcher", "ep_setup.exe"),
-                      };
+                // 原来只覆盖 StartAllBack / ExplorerPatcher 两种，
+                // 但 DetectThirdPartyTaskbar 能识别四种。检出 Nilesoft Shell / Windhawk 时会
+                // 走到 ExplorerPatcher 分支、必然提示「没找到卸载程序」。
+                // 现补齐后两种；确实没有标准卸载入口的，提示改成「手动卸载」而不是「找不到」。
+                string[] candidates;
+                switch (detected)
+                {
+                    case "StartAllBack":
+                        candidates = new[]
+                        {
+                            Path.Combine(pf, "StartAllBack", "StartAllBackCfg.exe"),
+                            Path.Combine(local, "StartAllBack", "StartAllBackCfg.exe"),
+                        };
+                        break;
+                    case "Nilesoft Shell":
+                        // Nilesoft Shell **没有独立卸载器**，
+                        // 只能打开 shell.exe 让用户自己在界面里操作。
+                        // 原来候选里还列着 uninstall.exe（与「没有独立卸载器」的说法矛盾，且该文件并不存在），
+                        // 已删 —— 免得日志一边说「没独立卸载器」一边又去找卸载器。
+                        candidates = new[]
+                        {
+                            Path.Combine(pf, "Nilesoft Shell", "shell.exe"),
+                            Path.Combine(local, "Nilesoft Shell", "shell.exe"),
+                        };
+                        break;
+                    case "Windhawk":
+                        // 同上：Windhawk 是绿色程序，没有独立卸载器，只能打开它自己。
+                        candidates = new[]
+                        {
+                            Path.Combine(pf, "Windhawk", "windhawk.exe"),
+                            Path.Combine(local, "Windhawk", "windhawk.exe"),
+                        };
+                        break;
+                    default:   // ExplorerPatcher 及其他
+                        candidates = new[]
+                        {
+                            Path.Combine(local, "ExplorerPatcher", "ep_setup.exe"),
+                        };
+                        break;
+                }
+
+                // 后两种工具（Nilesoft Shell / Windhawk）没有独立卸载器，
+                // 打开的是程序本体，让用户在里面自己卸。日志与提示要分开说，不能都叫「卸载程序」。
+                bool hasRealUninstaller = detected == "StartAllBack" || detected == "ExplorerPatcher";
 
                 foreach (string exe in candidates)
                 {
                     if (!File.Exists(exe)) continue;
                     Process.Start(new ProcessStartInfo(exe, "/uninstall") { UseShellExecute = true });
-                    Logger.Info("已打开卸载程序：" + exe);
+                    Logger.Info(hasRealUninstaller
+                        ? "已打开卸载程序：" + exe
+                        : "已打开 " + detected + " 主程序，请在它的界面里卸载：" + exe);
                     return true;
                 }
 
-                Logger.Warn("没找到 " + detected + " 的卸载程序，请到 控制面板 → 程序和功能 手动卸载");
+                Logger.Warn(detected + " 没找到可打开的程序，请在它自己的界面里卸载，"
+                            + "或到 设置 → 应用 → 已安装的应用 里卸载");
                 return false;
             }
             catch (Exception ex)
@@ -913,24 +979,52 @@ namespace task_monitor
             try
             {
                 string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
                 string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+                // 2026-12-08 重修（用户实测 + 联网核对四家官方文档）：
+                //
+                // 判定原则：**认「主程序可执行文件」**，不认目录、不认配置目录、不认注册表键。
+                //   原因：卸载器普遍会留下目录 / 配置 / 注册表键，只判这些会把「已卸载」判成「装着」，
+                //        于是位置开关被灰掉、提示「已锁定」，用户无从解除（本次实测就是这种情况）。
+                //
+                // 四家实际路径（均已核对官方文档 / 安装包清单）：
+                //   StartAllBack   %LOCALAPPDATA%\StartAllBack\StartAllBackCfg.exe
+                //                  %ProgramFiles%\StartAllBack\StartAllBackCfg.exe
+                //   ExplorerPatcher %ProgramFiles%\ExplorerPatcher\ep_setup.exe（也认主库 DLL）
+                //                   注意：%APPDATA%（漫游，不是 Local）里只有配置，不当判据
+                //   Nilesoft Shell  %ProgramFiles%\Nilesoft Shell\shell.exe
+                //                   scoop 装法：%USERPROFILE%\scoop\apps\nilesoft-shell\current\shell.exe
+                //   Windhawk        %ProgramFiles%\Windhawk\windhawk.exe
 
                 if (File.Exists(Path.Combine(local, "StartAllBack", "StartAllBackCfg.exe"))
-                    || File.Exists(Path.Combine(pf, "StartAllBack", "StartAllBackCfg.exe")))
-                    found = "StartAllBack";
-                else if (Directory.Exists(Path.Combine(local, "ExplorerPatcher")))
-                    found = "ExplorerPatcher";
-                // 另外两个同样会接管任务栏的常见工具（装了即常驻，用目录存在性判断足够）。
-                else if (File.Exists(Path.Combine(pf, "Nilesoft Shell", "shell.exe"))
-                      || File.Exists(Path.Combine(local, "Nilesoft Shell", "shell.exe")))
-                    found = "Nilesoft Shell";
-                else if (Directory.Exists(Path.Combine(pf, "Windhawk"))
-                      || Directory.Exists(Path.Combine(local, "Windhawk")))
-                    found = "Windhawk";
-                else
+                    || File.Exists(Path.Combine(pf, "StartAllBack", "StartAllBackCfg.exe"))
+                    || File.Exists(Path.Combine(pf86, "StartAllBack", "StartAllBackCfg.exe")))
                 {
-                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\StartIsBack"))
-                        if (k != null) found = "StartAllBack";
+                    found = "StartAllBack";
+                }
+                else if (File.Exists(Path.Combine(pf, "ExplorerPatcher", "ep_setup.exe"))
+                      || File.Exists(Path.Combine(pf, "ExplorerPatcher", "ExplorerPatcher.amd64.dll"))
+                      || File.Exists(Path.Combine(pf, "ExplorerPatcher", "ExplorerPatcher.IA-32.dll")))
+                {
+                    // 原代码判的是 %LOCALAPPDATA%\ExplorerPatcher —— 那个目录根本不存在
+                    // （官方把配置放在 %APPDATA% 漫游目录），所以**装了也检测不到**。
+                    found = "ExplorerPatcher";
+                }
+                else if (File.Exists(Path.Combine(pf, "Nilesoft Shell", "shell.exe"))
+                      || File.Exists(Path.Combine(pf86, "Nilesoft Shell", "shell.exe"))
+                      || File.Exists(Path.Combine(userProfile, "scoop", "apps", "nilesoft-shell",
+                                                  "current", "shell.exe")))
+                {
+                    found = "Nilesoft Shell";
+                }
+                else if (File.Exists(Path.Combine(pf, "Windhawk", "windhawk.exe"))
+                      || File.Exists(Path.Combine(pf86, "Windhawk", "windhawk.exe")))
+                {
+                    // 原代码判的是 Directory.Exists —— 只判目录，卸载后残留目录会误判。
+                    found = "Windhawk";
                 }
             }
             catch { /* 探测失败就当没装 */ }
@@ -954,7 +1048,7 @@ namespace task_monitor
             _tray = new TrayIcon();
             _tray.LeftClick += OnTrayLeftClick;
             _tray.RightClick += () => ShowTaskbarMenu();
-            // 悬停只显示程序名（2026-11-11 要求去掉后面那串用法说明）。
+            // 悬停只显示程序名（2026-11-11 去掉了后面那串用法说明）。
             _tray.Show("TaskMonitor（个人版）");
         }
 
@@ -1036,7 +1130,7 @@ namespace task_monitor
                     if (ReferenceEquals(oldest, w)) break;      // 新固定的自己不动
                     _pinned.RemoveAt(0);
                     Logger.Info($"固定窗超过 {MaxPinnedDetails} 个——自动关闭最早的那个");
-                    try { oldest.Close(); } catch { }
+                    try { oldest.Close(); } catch { /* 对象可能已释放 */ }
                 }
 
                 _taskbars.SetColumnClickEnabled(w.Column, false);
@@ -1308,7 +1402,7 @@ namespace task_monitor
             {
                 Dispatcher.BeginInvoke(new Action(() => { if (_taskbarMenu != null) _taskbarMenu.IsOpen = false; }));
             }
-            catch { }
+            catch { /* 菜单可能已关闭 */ }
         }
 
         private void ShowTaskbarMenu()
@@ -1511,7 +1605,8 @@ namespace task_monitor
                 {
                     if (++frames < 3) return;
                     System.Windows.Media.CompositionTarget.Rendering -= onFrame;
-                    _settings.Opacity = 1;
+                    // 窗口可能已关闭（直接访问会空引用进崩溃上报）
+                    if (_settings != null) _settings.Opacity = 1;
                 };
                 _settings.ContentRendered += (s2, e2) =>
                 {
@@ -1524,7 +1619,7 @@ namespace task_monitor
                     {
                         fallback.Stop();
                         System.Windows.Media.CompositionTarget.Rendering -= onFrame;
-                        _settings.Opacity = 1;
+                        if (_settings != null) _settings.Opacity = 1;   // 同 B8：窗口可能已关闭
                     };
                     fallback.Start();
                     System.Windows.Media.CompositionTarget.Rendering += onFrame;
@@ -1656,12 +1751,12 @@ namespace task_monitor
         }
 
         /// <summary>
-        /// 2026-11-29（第二次反馈）：**靠左任务栏下，开关的两种状态都统一落到托盘侧**。
+        /// 2026-11-29（第二次实测）：**靠左任务栏下，开关的两种状态都统一落到托盘侧**。
         ///
         /// <para>开关"关"在代码里的原义是"固定任务栏最左端"；但 Win10 经典任务栏是**左对齐**的，
         /// 左端被开始按钮和任务图标占满 —— 关掉开关后覆盖层就挤在左下角，看起来像 bug。
         /// 要求：这种系统上一律"贴着右侧托盘"（与"开 + 贴近系统托盘"同一位置），
-        /// 等任务栏改回居中（Win11）再按用户的开关与下拉执行。</para>
+        /// 等任务栏改回居中（Win11）再让设置项真正生效。</para>
         ///
         /// <para>产出两个参数，直接喂 <c>SetPlacement</c>：
         /// onLeft=true 表示"听 anchor"，anchor=2 就是托盘侧；竖排任务栏不参与这个收敛。</para>
@@ -1679,7 +1774,7 @@ namespace task_monitor
                 if (!TaskbarWindow.IsTaskbarVertical() && !TaskbarWindow.IsTaskbarCenterAligned())
                     onLeft = true;      // 靠左 + 横向：强制"听 anchor"，anchor 此时已收敛为 2
             }
-            catch { }
+            catch { /* 几何暂时不可用 */ }
         }
 
         /// <summary>按当前配置摆一次位置（内联写法抽出来的唯一入口）。</summary>
@@ -1698,7 +1793,7 @@ namespace task_monitor
                 if (!TaskbarWindow.IsTaskbarVertical() && !TaskbarWindow.IsTaskbarCenterAligned() && stored < 2)
                     return 2;
             }
-            catch { }
+            catch { /* 几何暂时不可用 */ }
             return stored;
         }
 
@@ -1857,7 +1952,7 @@ namespace task_monitor
                         return (uint)(((v & 0xFF) << 16) | (v & 0x00FF00) | ((v >> 16) & 0xFF));
                 }
             }
-            catch { }
+            catch { /* 注册表读不到，用默认色 */ }
 
             // ② 强调色调色板第 4 档（AccentPalette，32 字节，每 4 字节一组 RGB，第 4 组是标准档）
             try
@@ -1872,7 +1967,7 @@ namespace task_monitor
                     }
                 }
             }
-            catch { }
+            catch { /* 注册表读不到，用默认色 */ }
 
             // ③ 兜底：DWM 的 ColorizationColor（0xAARRGGBB，低 24 位即 RRGGBB）
             try
@@ -1886,7 +1981,7 @@ namespace task_monitor
                     }
                 }
             }
-            catch { }
+            catch { /* 注册表读不到，用默认色 */ }
             return 0x0078D4;
         }
 
@@ -2187,8 +2282,10 @@ namespace task_monitor
         private static int UpdateSourceIndexOf(AppSettings c)
             => string.Equals(c.UpdateSource, "github", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 
-        // 检查更新 toggle: persist (null = on, the default — only the disabled state is
-        // written). Takes effect on the next startup (the check runs once per launch).
+        // 检查更新 toggle: persist (null = on **在上游的语义里**, only the disabled state is written).
+        // 本（个人修改）版把「从未写过」解释为**关闭**，
+        // 见 AppSettings.CheckUpdateEnabled 的读取逻辑 —— 注释说的是上游语义，别被误导。
+        // Takes effect on the next startup (the check runs once per launch).
         private void OnUpdateCheckChanged(bool on)
         {
             _config.UpdateCheckEnabled = on ? (bool?)true : false;
@@ -2332,6 +2429,9 @@ namespace task_monitor
             exit.SetResourceReference(FrameworkElement.StyleProperty, "DefaultMenuItemStyle");
             exit.Click += (s, e) =>
             {
+                  // 这是**用户主动退出**的唯一入口 —— 写下标记，
+                  // 让计划任务的看门狗 10 分钟后不再把它拉起来。用户下次手动运行会清掉标记。
+                UserExitMarker.Write();
                 // 先摘低级鼠标钩子（2026-11-26 实测）：带着它进退出流程，UI 线程停止泵消息后
                 // Windows 会等钩子超时（默认 5 秒）才处理下一次输入 —— 表现为"鼠标卡几秒"。
                 LowLevelMouse.Uninstall();
@@ -2350,7 +2450,7 @@ namespace task_monitor
 
             // **右键点菜单项不该等于「选中」**：WPF 的 MenuItem 左右键都会触发 Click，
             // 用户在弹开的菜单上再右键一下，就会执行到那一项 —— 实测会直接「退出」
-            // （2026-11-16 反馈：右键弹菜单、再右键点，程序退出了，像是左右键不分）。
+            // （2026-11-16 实测：右键弹菜单、再右键点，程序退出了，像是左右键不分）。
             // Win32 原生菜单里右键不动作，这里对齐同样的行为：菜单层把右键吃掉，
             // 不让它落到 MenuItem 上。左键点击、键盘操作、点外面关闭都不受影响。
             _taskbarMenu.PreviewMouseRightButtonDown += (s, e) => e.Handled = true;

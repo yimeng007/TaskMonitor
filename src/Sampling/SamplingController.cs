@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Diagnostics;
 using System.Threading;
@@ -13,11 +18,17 @@ namespace task_monitor
     internal sealed class SamplingController
     {
         private const int DefaultSampleIntervalMs = 1000;
-        private const int MinSampleIntervalMs = 250;
+        // 原注释说「PDH 官方要求 >= 1 秒」，但下限只提到 500ms —— 不满足自己写的理由。
+        // 事实澄清：设置页的间隔档位是 0.5 / 1 / 2 秒，**没有 250ms 这一档**，
+        // 所以这个下限只是防御手工改 yaml 时的兜底值，不改变界面可选项。
+        // 取 500ms 的理由改为实话：挡住「手改 yaml 填 100ms」这种会明显拖慢 PDH 的值；
+        // 真正的 PDH 精度保障靠「界面档位最低 0.5 秒」+ 各 PDH 采样器自己的容错。
+        // 如果将来要支持 250ms 档，必须同时把 PDH 类计数器改成「内部按 1 秒采样」。
+        private const int MinSampleIntervalMs = 500;
         private const int MaxSampleIntervalMs = 10000;
         private const int InitialRebuildDelayMs = 1000;
         private const int MaxRebuildDelayMs = 30000;
-        // 退出时等采样线程收尾的上限。1000ms → 250ms：线程末尾自己会清 SRUM，
+        // 退出时等采样线程收尾的上限。1000ms → 250ms → **120ms**（实际值见下一行；注释链没跟上最后一改）：线程末尾自己会清 SRUM，
         // 等满一秒只是把退出拖长（2026-11-21 与 18.2 的"快速关闭"口径对齐）。
         private const int StopJoinMs = 120;   // 实测 120 比 60 更快：60 时两条线程都等到超时（2026-11-25）
 
@@ -81,7 +92,7 @@ namespace task_monitor
                 _stopping = true;
                 _thread = null;
             }
-            try { _wake.Set(); } catch { }
+            try { _wake.Set(); } catch { /* 退出清理，单步失败无副作用 */ }
         }
 
         public void Stop()
@@ -206,7 +217,7 @@ namespace task_monitor
         }
 
         /// <summary>
-        /// 2026-11-29（要求三态跟紧响应）：网络详情页**打开的那一下就催一次探测**。
+        /// 网络详情页**打开的那一下就催一次探测** —— 三态要跟紧响应，不能等下一拍。
         ///
         /// <para>原因：公网 IP 平时 10 分钟才查一次、公网延迟也有自己的节拍，首开时这些值可能还是
         /// "未知"，三态行就会先显示"网关不通"再跳到"在线"，看起来像卡了一下。
@@ -287,6 +298,14 @@ namespace task_monitor
             sampler.SetNetAdapter(_netAdapterId);
             sampler.SetClashApi(_clashEnabled, _clashApiAddress, _clashApiSecret);
             sampler.SetPublicIpLookup(_publicIpLookupEnabled);
+            // 采样间隔也要同步。
+            // 原实现只在 SetSampleInterval 里写 _sampler.SampleIntervalMs，而 App 启动时
+            // 在采样线程创建 _sampler **之前**就调了 SetSampleInterval —— 那时 s 为 null，
+            // 值被丢弃。之后采样线程 new SystemSampler 用的是字段默认 1000，
+            // 于是 NetSampler 拿到的永远是 1000：间隔调到 6 秒以上时，
+            // 休眠阈值仍是 max(5, 1×2)=5 秒，每拍都被判成「休眠唤醒」→ 网速恒 0。
+            // 这里补上，保证任何时刻新建的采样器都带上当前间隔。
+            sampler.SampleIntervalMs = _sampleIntervalMs;
         }
 
         private void SampleAndPublish(SystemSampler sampler)
