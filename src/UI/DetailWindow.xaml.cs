@@ -52,7 +52,7 @@ namespace task_monitor
         // 原来每次 ShowColumn 都 new 一个视图，反复切页要反复建控件/展开模板/排版，
         // 表现为"第一次点卡、后面切顺"。这里把**无一次性状态**的三个视图（CPU/内存/网络）
         // 缓存起来复用；磁盘与 GPU 带开关/标签状态（DiskDetailView 还依赖 Loaded 只触发一次），
-        // 复用会让状态跨次残留，暂时仍保持每次新建。
+        // 复用会让状态跨次残留，所以磁盘与 GPU 不进缓存，仍每次新建。
         private readonly IDetailView[] _viewCache = new IDetailView[5];
 
         private IDetailView CreateView(int column)

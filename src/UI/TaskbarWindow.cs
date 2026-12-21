@@ -1177,7 +1177,8 @@ namespace task_monitor
                         break;
                     }
                     Thread.Sleep(1000);
-                    TryGetWindowRectGuarded(taskbar, 500, out taskbarRect);   // boot layout still settling (guarded, gotchas §43)
+                    // 成功才刷新：失败时保留上一份好矩形，避免 0×0 使 :1207 误判横排（与其余调用点一致）。
+                    if (TryGetWindowRectGuarded(taskbar, 500, out var refreshedRect)) taskbarRect = refreshedRect;   // boot layout still settling (guarded, gotchas §43)
                 }
                 if (!classical && !IsWindows11Taskbar(taskbar))
                 {
@@ -1217,7 +1218,7 @@ namespace task_monitor
             if (floating)
             {
                 // 悬浮模式永远是横排（竖直对它强制为 false），所以它的高度**不能**取自任务栏条带：
-                // 侧边任务栏上那条「带子」就是整根 1440 高的竖条，结果卡片出来是 224x1440 ——
+                // 侧边任务栏上那条「带子」就是整根屏幕高的竖条，结果卡片出来是 224×屏幕高 ——
                 // 一根贴在桌面上的柱子（2026-11-10 报的）。改用横排条带会给的同一个 DIP 高度：
                 // 块高加上内边距（44+4 = 通常的 48），紧凑模式是 40+2。
                 taskbarBandH = DpiScaleCeil(StripBlockH(_compactLayout) + StripBlockPad(_compactLayout), dpi);
@@ -3744,7 +3745,7 @@ namespace task_monitor
         /// <para>2026-11-11 改用采样法：原先用 GetForegroundWindow 问「前台是谁」，被点「显示
         /// 桌面」时的壳窗口骗得很惨——Win11 的任务视图宿主 XamlExplorerHostIslandWindow 之类
         /// 矩形常年等于整屏，动画期间短暂拿到焦点就会被判成全屏应用，悬浮窗当场消失
-        /// （实测日志 22:34:08 / 22:34:30 那一串隐藏-恢复抖动）。前台窗口只说明键盘焦点在谁
+        /// （实测日志里那一串隐藏-恢复抖动）。前台窗口只说明键盘焦点在谁
         /// 身上，不说明屏幕上真的显示着什么；WindowFromPoint 只认真的显示着的窗口。</para>
         /// <para>排除：本进程自己的窗口（悬浮卡片、详情弹窗、设置）、explorer 的壳窗口（桌面
         /// Progman/WorkerW、任务栏、任务视图宿主——按 pid 排除，再按类名兜一层，防 pid 取不到）。
@@ -4566,8 +4567,8 @@ namespace task_monitor
                 msg += $"，覆盖层=({ov.left},{ov.top})-({ov.right},{ov.bottom}) {ov.right - ov.left}x{ov.bottom - ov.top}px";
                 bool mayLeaveMonitor = isFloating
                     && (floating.Owner._floatingAllowOutOfBounds || floating.FloatDockEdge != 0);
-                // 任务栏「自动隐藏」滑动期间它自己就在显示器外（实测 y 从 1392 一路滑到 1486，
-                // 屏幕只有 1440 高）。覆盖层是它的子窗口，当然跟着出去 —— 那不是「我们的错位」，
+                // 任务栏「自动隐藏」滑动期间它自己就在显示器外（实测 y 一路滑出屏幕底边，
+                // 屏幕高度有限）。覆盖层是它的子窗口，当然跟着出去 —— 那不是「我们的错位」，
                 // 2026-11-14 起不再当告警刷屏（100ms 跟随会让它一秒撞上七八次）。
                 bool taskbarItselfOutside = TryGetWindowRectGuarded(taskbar, 300, out var tbRect)
                     && (tbRect.left < mi.rcMonitor.left || tbRect.top < mi.rcMonitor.top

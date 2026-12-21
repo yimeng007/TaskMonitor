@@ -152,7 +152,7 @@
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="温度：" FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
-                                       ToolTip="硬盘温度，来自 NVMe/SATA 的 SMART 数据" />
+                                       ToolTip="硬盘温度，来自 NVMe/SATA 的 SMART 或存储层温度属性；读不到显示占位" />
                                 <TextBlock Text="{Binding TemperatureText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
@@ -200,7 +200,7 @@
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="类型：" FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
-                                       ToolTip="介质类型：SSD（无寻道惩罚）或 HDD（有旋转延迟）" />
+                                       ToolTip="介质类型：SSD / HDD / eMMC / UFS / SCM 等（按存储总线类型判定，其余看是否有寻道惩罚）" />
                                 <TextBlock Text="{Binding Kind, Converter={StaticResource DiskKind}}" FontSize="12" />
                             </StackPanel>
                         </Grid>
@@ -212,14 +212,14 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="通电：" FontSize="12"
-                                           ToolTip="累计通电小时数（SMART 属性 09），可作使用年限参考"
+                                           ToolTip="累计通电小时数（ATA SMART 属性 09 / NVMe 日志），可作使用年限参考"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="{Binding PowerOnHoursText}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="剩余寿命：" FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
-                                       ToolTip="剩余寿命百分比，低于 10% 建议更换。移动硬盘常读不到，显示占位属正常" />
+                                       ToolTip="剩余寿命百分比，低于 10% 建议更换。机械硬盘（HDD）没有磨损寿命项，移动硬盘常读不到，显示占位属正常" />
                                 <TextBlock Text="{Binding LifePercentText}" FontSize="12" />
                             </StackPanel>
                         </Grid>

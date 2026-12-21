@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Globalization;
 using System.Windows.Data;
@@ -6,7 +11,7 @@ namespace task_monitor
 {
     /// <summary>
     /// XAML bridge for the disk detail view: maps a <see cref="DiskKind"/> to its display
-    /// string (SSD / HDD / USB / SD / SCM / 未知) in the per-disk tab.
+    /// string (SSD / HDD / SCM / USB / SD 卡 / eMMC / UFS / 未知) in the per-disk tab.
     /// </summary>
     public sealed class DiskKindConverter : IValueConverter
     {
@@ -19,6 +24,8 @@ namespace task_monitor
                     DiskKind.Scm => "SCM",
                     DiskKind.Usb => "USB",
                     DiskKind.Sd => "SD 卡",
+                    DiskKind.Emmc => "eMMC",
+                    DiskKind.Ufs => "UFS",
                     _ => "未知",
                 }
                 : "未知";

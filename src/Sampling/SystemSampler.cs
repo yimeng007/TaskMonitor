@@ -309,9 +309,12 @@ namespace task_monitor
             bool netStopped = _netInfo.Shutdown();
             bool clashStopped = _clash.Shutdown();
             _gpu.Shutdown();
-            // B14（评审）：PDH 查询（中断/DPC、按进程 GPU）原来只开不关，退出时统一释放。
+            // PDH 查询（中断/DPC、按进程 GPU）原来只开不关，退出时统一释放。
             _procGpu.Release();
             CpuInterrupt.Release();
+            // NetSampler 静态事件退订 + SystemSummarySampler 构造的 PDH 查询释放。
+            _net.Shutdown();
+            _summary.Release();
             return released && netStopped && clashStopped;
         }
 
@@ -328,7 +331,7 @@ namespace task_monitor
 
         // 分步阈值：每个采样步骤的正常耗时差几十倍，共用一个 150ms 会两头不准 ——
         // 内存(<1ms)卡到 100ms 也不报，进程枚举(80ms 正常)稍一波动就报。
-        // 取值原则：正常值的 5~10 倍。回测依据见 资料/03-技术资料/采样慢步骤阈值-建议与依据.md
+        // 取值原则：正常值的 5~10 倍。
         private static readonly Dictionary<string, int> SlowStepLimits =
             new Dictionary<string, int>(StringComparer.Ordinal)
             {

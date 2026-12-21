@@ -6,19 +6,33 @@
 using System;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace task_monitor
 {
     /// <summary>
-    /// 网络"健康"指标（2026-11-24 加）：IP 层丢包/错误、TCP 连接数、网关/DNS。
+    /// 网络健康指标（全部用户态接口、无出网）：
+    ///   · IP 层丢包/错误：iphlpapi.GetIpStatisticsEx(AF_INET) → MIB_IPSTATS
+    ///   · TCP 连接数（v4+v6，含监听）：iphlpapi.GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)
+    ///   · 网关/DNS：WMI Win32_NetworkAdapterConfiguration（缓存 5 分钟）
     ///
-    /// 这些是排查"网慢/掉线"的第一手信息：吞吐量正常但丢包在涨，说明链路有问题；
-    /// 连接数暴涨常见于 P2P/挖矿/异常进程。
-    /// 全部用户态接口（iphlpapi + WMI），无驱动、无出网。
+    /// 官方文档要点：
+    ///   · GetIpStatisticsEx 成功返回 NO_ERROR(0)；MIB_IPSTATS 字段顺序按下述结构体；
+    ///   · GetExtendedTcpTable：pTable=NULL 首次调用返回 ERROR_INSUFFICIENT_BUFFER(122) 并写入所需字节数，
+    ///     按该大小分配缓冲后二次调用；返回的表首 DWORD 为 dwNumEntries；AF_INET=2 / AF_INET6=23；
+    ///   · Win32_NetworkAdapterConfiguration：IPEnabled / DefaultIPGateway / DNSServerSearchOrder。
     /// </summary>
     internal static class NetHealth
     {
+        private const uint NO_ERROR = 0;
+        private const uint ERROR_INSUFFICIENT_BUFFER = 122;
+        private const uint AF_INET = 2;
+        private const uint AF_INET6 = 23;
+        private const int TCP_TABLE_OWNER_PID_ALL = 5;
+
         // ---------- IP 统计（丢包 / 错误）----------
+
+        // 文档 MIB_IPSTATS（ipmib.h / iphlpapi.h）：23 个 ULONG，顺序固定。
         [StructLayout(LayoutKind.Sequential)]
         private struct MIB_IPSTATS
         {
@@ -50,57 +64,58 @@ namespace task_monitor
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern uint GetIpStatisticsEx(out MIB_IPSTATS statistics, uint family);
 
-        private const uint AF_INET = 2;
-
-        /// <summary>累计丢包与错误（自开机）。读不到返回 false。</summary>
+        /// <summary>累计丢包与错误（自开机，仅 IPv4）。读不到返回 false。</summary>
         public static bool TryReadIpStats(out long discards, out long errors)
         {
             discards = 0;
             errors = 0;
             try
             {
-                if (GetIpStatisticsEx(out var s, AF_INET) != 0) return false;
+                if (GetIpStatisticsEx(out MIB_IPSTATS s, AF_INET) != NO_ERROR) return false;
                 discards = s.dwInDiscards + s.dwOutDiscards;
                 errors = s.dwInHdrErrors + s.dwInAddrErrors + s.dwOutNoRoutes;
                 return true;
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
         }
 
         // ---------- TCP 连接数 ----------
+
         [DllImport("iphlpapi.dll", SetLastError = true)]
-        private static extern uint GetExtendedTcpTable(IntPtr pTcpTable, ref int pdwSize,
-            bool bOrder, uint ulAf, int tableClass, uint reserved);
+        private static extern uint GetExtendedTcpTable(
+            IntPtr pTcpTable, ref int pdwSize,
+            [MarshalAs(UnmanagedType.Bool)] bool bOrder,
+            uint ulAf, int tableClass, uint reserved);
 
-        private const int TCP_TABLE_OWNER_PID_ALL = 5;
-        private const uint AF_INET6 = 23;
-
-        /// <summary>当前 TCP 连接数（IPv4 + IPv6，含监听）。读不到返回 -1。</summary>
+        private static readonly object _tcpSync = new object();
         private static int _tcpCached = -1;
-        private static DateTime _tcpAt = DateTime.MinValue;
+        private static long _tcpAtTicks;   // DateTime.UtcNow.Ticks
 
+        /// <summary>当前 TCP 连接数（IPv4 + IPv6，含监听）。读不到返回 -1。缓存 2 秒。</summary>
         public static int TcpConnectionCount()
         {
-            // B5（评审）：枚举 v4+v6 两张全表在 1 Hz 下不算贵，但没必要 —— 缓存 2 秒；
-            // 界面上这个数字只是"量级"参考。
-            if ((DateTime.UtcNow - _tcpAt).TotalSeconds < 2) return _tcpCached;
-            _tcpAt = DateTime.UtcNow;
-            _tcpCached = CountTcpAll();
-            return _tcpCached;
+            lock (_tcpSync)
+            {
+                long now = DateTime.UtcNow.Ticks;
+                if (_tcpAtTicks != 0 && now - _tcpAtTicks < TimeSpan.TicksPerSecond * 2) return _tcpCached;
+                _tcpAtTicks = now;
+                _tcpCached = CountTcpAll();
+                return _tcpCached;
+            }
         }
 
+        // 两个族分别取：单个族失败返回 -1（区分「读不到」与「真的 0 条」）；
+        // 无 IPv6 的机器 v6 失败时仍保留 v4 数字，两者都失败才整体 -1。
         private static int CountTcpAll()
         {
-            // 两个族分别取：CountTcp 失败返回 -1（而不是 0），
-            // 这样界面能区分「读不到」(`—`) 与「真的 0 条」。
-            // 但**不能「任一失败就整体 -1」**：无 IPv6 的机器上 v6 查询会失败，
-            // 那样会把 v4 的正常数字也丢掉。规则是「哪个族能读就用哪个」，
-            // 两族都失败才算整体失败。
             int v4 = CountTcp(AF_INET);
             int v6 = CountTcp(AF_INET6);
-            if (v4 < 0 && v6 < 0) return -1;      // 两族都失败 → 真的读不到
-            if (v4 < 0) return v6;                // 只有 v6 可读（无 IPv4 的极端）
-            if (v6 < 0) return v4;                // 只有 v4 可读（无 IPv6 的机器，常见）
+            if (v4 < 0 && v6 < 0) return -1;
+            if (v4 < 0) return v6;
+            if (v6 < 0) return v4;
             return v4 + v6;
         }
 
@@ -109,36 +124,50 @@ namespace task_monitor
             try
             {
                 int size = 0;
-                GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0);
-                if (size <= 0) return -1;                // 失败：拿不到所需缓冲区大小
+                uint rc = GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0);
+                if ((rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) || size <= 0) return -1;
+
                 IntPtr buf = Marshal.AllocHGlobal(size);
                 try
                 {
-                    if (GetExtendedTcpTable(buf, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0) != 0)
-                        return -1;                       // 失败：真正的调用没成功
-                    return Marshal.ReadInt32(buf);       // 首字段就是 dwNumEntries
+                    rc = GetExtendedTcpTable(buf, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0);
+                    if (rc != NO_ERROR) return -1;
+                    return Marshal.ReadInt32(buf);   // MIB_TCPTABLE_OWNER_PID.dwNumEntries
                 }
-                finally { Marshal.FreeHGlobal(buf); }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
             }
-            catch { return -1; }                         // 失败：分配/封送异常
+            catch
+            {
+                return -1;
+            }
         }
 
         // ---------- 网关 / DNS（WMI，缓存 5 分钟）----------
-        private static string _gateway = "";
-        private static string _dns = "";
-        private static DateTime _netCfgAt = DateTime.MinValue;
 
-        /// <summary>作废网关/DNS 缓存 —— 用户点"刷新"时调用，不必等 300 秒。</summary>
-        public static void InvalidateGatewayCache() => _netCfgAt = DateTime.MinValue;
+        private static volatile string _gateway = "";
+        private static volatile string _dns = "";
+        private static long _netCfgFetchedAtTicks;   // DateTime.UtcNow.Ticks；0 = 失效
+
+        /// <summary>作废网关/DNS 缓存（用户点刷新、换网、适配器变化时调用）。</summary>
+        public static void InvalidateGatewayCache()
+        {
+            Interlocked.Exchange(ref _netCfgFetchedAtTicks, 0);
+        }
 
         public static void ReadGatewayAndDns(out string gateway, out string dns)
         {
-            if ((DateTime.UtcNow - _netCfgAt).TotalSeconds > 300)
+            long now = DateTime.UtcNow.Ticks;
+            long fetched = Interlocked.Read(ref _netCfgFetchedAtTicks);
+            if (fetched == 0 || now - fetched > TimeSpan.TicksPerMinute * 5)
             {
-                _netCfgAt = DateTime.UtcNow;
-                // 原来只在"值为空"时才写，换网后永远停在旧网关。
-                // 改为：每轮用局部变量重新取，取到就覆盖；WMI 失败则沿用上一轮的值。
-                string gw = "", dnsServers = "";
+                Interlocked.Exchange(ref _netCfgFetchedAtTicks, now);
+
+                // 每轮用局部变量重新取（不再只写空值）；WMI 失败沿用上一轮的值，避免界面闪空。
+                string gw = "";
+                string dnsServers = "";
                 try
                 {
                     using (var q = new ManagementObjectSearcher(
@@ -162,7 +191,6 @@ namespace task_monitor
                 }
                 catch
                 {
-                    // WMI 不可用 → 沿用上一轮的值（不清空，避免界面闪成空）
                     gw = _gateway;
                     dnsServers = _dns;
                 }

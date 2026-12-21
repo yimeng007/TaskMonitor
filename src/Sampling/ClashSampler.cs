@@ -344,11 +344,16 @@ namespace task_monitor
                 if (string.IsNullOrEmpty(secret)) secret = _guiProbedSecret;
             }
 
+            // 仅地址/密钥真变时才重做能力探测；SystemSampler 每拍都调本方法，
+            // 无条件清零会让 _noProcessStreak 永远到不了阈值，提示永不触发。
+            bool endpointChanged = _apiAddress != address || _apiSecret != secret;
             _apiAddress = address;
             _apiSecret = secret;
-            // 换了地址/密码 = 可能换了客户端，重新做能力探测。
-            _noProcessStreak = 0;
-            _noProcessHintLogged = false;
+            if (endpointChanged)
+            {
+                _noProcessStreak = 0;
+                _noProcessHintLogged = false;
+            }
         }
 
         /// <summary>The latest published per-process proxy rates (never null). One

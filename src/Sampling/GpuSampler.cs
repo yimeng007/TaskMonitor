@@ -5,294 +5,47 @@
 
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace task_monitor
 {
     /// <summary>
-    /// One GPU adapter's identity + live metrics. Identity (Name, memory caps) is fixed at
-    /// enumeration; the metrics are updated in place each second by <see cref="GpuSampler"/>
-    /// (on the taskbar STA thread) and observed by the GPU detail view through
-    /// INotifyPropertyChanged — same long-lived-object contract as <see cref="DiskInfo"/>,
-    /// so the view's pivot tabs bind once and keep their selection across ticks.
+    /// GPU 采样器（partial 核心）：按盘/按适配器维护状态机，每拍采集引擎运行时间、温度、
+    /// 显存占用，并按 显示方式 / 温度来源 聚合出 headline。
+    ///
+    /// 文件划分（2026-12-15 按微软/厂家文档核对后拆分）：
+    ///   · GpuInfo.cs             GpuInfo（INPC 模型）/ GpuTempText / GpuSample
+    ///   · GpuSampler.cs          本文件：状态机、Sample、SampleAdapter、PDH 引擎映射
+    ///   · GpuSampler.DxCore.cs   DXCore QueryState / 属性读取（UTF-8 名称、HardwareID）、cap 取整
+    ///   · GpuSampler.Device.cs   DXCore 适配器枚举、NVML 设备匹配、移除/释放
+    ///   · ProcessGpuSampler.cs   每进程 GPU%（PDH \GPU Engine(*)\Utilization Percentage）
+    ///   · NvmlInterop*.cs        NVML 功耗 / 风扇 / 显存活动 / 温度（按卡）
+    ///
+    /// 数据来源（微软官方文档 + 任务管理器口径）：
+    ///   engine%   = Δ(AdapterEngineRunningTimeMicroseconds) / Δwall(QPC) × 100
+    ///   adapter%  = MAX(engine%)               （任务管理器的聚合规则，不是平均）
+    ///   headline% = 按设置取 MAX / MEAN / 某块 GPU
+    ///   temperature = AdapterTemperatureCelsius（需物理适配器索引；驱动不支持时退回该卡 NVML 温度）
+    ///   dedicated/shared = AdapterMemoryUsageBytes 的 resident（Usage 状态不支持时退回 Budget.currentUsage）
+    ///   power/fan/显存活动 = NVML（按卡匹配设备；DXCore/PDH 不提供）
+    ///
+    /// 枚举（每 30 拍，同磁盘重探节奏）：CreateAdapterList 依次用 Win11 的 GPU 硬件属性 +
+    /// D3D12/D3D11 GRAPHICS + D3D12 CORE_COMPUTE 运行期属性（Win10 只认运行期属性），按
+    /// InstanceLuid 去重，IsHardware=false 的软件适配器（Microsoft Basic Render Driver）排除；
+    /// 每个适配器按 PhysicalAdapterCount 展开（LDA）。Win10 兼容：dxcore.dll 没有
+    /// IDXCoreAdapter1（GetPropertyWithInput），引擎名/数量经 PDH 引擎映射回填或探测运行时间
+    /// 状态；驱动不支持运行时间/显存状态时退回 PDH/Budget（见 NeedsPdhEngineData）。
+    ///
+    /// 温度来源：选中的 GPU N 若在场但驱动不报温度，必须显示 "--"，不能回退到
+    /// 别块卡的温度（旧实现只在“有有效读数”时记 specificTempFound，导致回退到最高温）。
     /// </summary>
-    internal sealed class GpuInfo : INotifyPropertyChanged
-    {
-        public string Name { get; }                 // DXCore DriverDescription ("NVIDIA GeForce …")
-        public long SharedTotalBytes { get; }       // SharedSystemMemory — fixed while enumerated
-
-        internal GpuInfo(string name, long sharedTotalBytes)
-        {
-            Name = name;
-            SharedTotalBytes = sharedTotalBytes;
-        }
-
-        public event PropertyChangedEventHandler PropertyChanged;
-
-        private string _tabTitle = "GPU";
-        /// <summary>Tab header, Task Manager style: "GPU 0", "GPU 1". Assigned by the sampler
-        /// at each enumeration (the numbering can shift when the adapter set changes).</summary>
-        public string TabTitle
-        {
-            get => _tabTitle;
-            internal set { if (_tabTitle != value) { _tabTitle = value; Notify(nameof(TabTitle)); } }
-        }
-
-        /// <summary>The N in "GPU N" — assigned with <see cref="TabTitle"/> at each
-        /// enumeration. The 显示方式 "特定 GPU" setting identifies its pick by this number
-        /// (same shift caveat as TabTitle).</summary>
-        public int Index { get; internal set; }
-
-        private double _utilPercent;
-        /// <summary>0–100, MAX across the adapter's engines — Task Manager's aggregate rule.</summary>
-        public double UtilPercent
-        {
-            get => _utilPercent;
-            internal set { if (_utilPercent != value) { _utilPercent = value; Notify(nameof(UtilPercent)); } }
-        }
-
-        private string _temperatureText = "--";
-        /// <summary>"65°C" (or "149°F" per the 温度单位 setting), or "--" when the driver
-        /// doesn't report one (Taskmgr hides the row in that case; the popup shows the dash
-        /// instead — the value staying visible tells the user the metric exists but is
-        /// unsupported). Always produced by <see cref="GpuTempText.Format"/>.</summary>
-        public string TemperatureText
-        {
-            get => _temperatureText;
-            internal set { if (_temperatureText != value) { _temperatureText = value; Notify(nameof(TemperatureText)); } }
-        }
-
-        private float _temperatureCelsius = float.NaN;
-        /// <summary>The last temperature read in °C — NaN when the driver doesn't report one.
-        /// The numeric twin of <see cref="TemperatureText"/>: the taskbar headline (最高温度 /
-        /// 特定 GPU) aggregates adapters by number, never by parsing the display string. No
-        /// INotifyPropertyChanged — nothing binds it.</summary>
-        public float TemperatureCelsius
-        {
-            get => _temperatureCelsius;
-            internal set => _temperatureCelsius = value;
-        }
-
-        private string _topEngineText = "--";
-        /// <summary>Dominant engine this tick, e.g. "3D" ("--" while idle / engine-less).</summary>
-        public string TopEngineText
-        {
-            get => _topEngineText;
-            internal set { if (_topEngineText != value) { _topEngineText = value; Notify(nameof(TopEngineText)); } }
-        }
-
-        private string _dedicatedText = "--";
-        /// <summary>"1.2 / 8.0 GB" — resident local-segment bytes over the Taskmgr-style cap.</summary>
-        // 数值版（画「专用 / 共享 GPU 内存」横条用，2026-11-23）：单位字节，0 表示不可用
-        public long DedicatedUsedBytes { get; private set; }
-        public long DedicatedTotalBytes { get; private set; }
-        public long SharedUsedBytes { get; private set; }
-
-        internal void SetMemoryBytes(long dedUsed, long dedTotal, long shUsed)
-        {
-            DedicatedUsedBytes = dedUsed;
-            DedicatedTotalBytes = dedTotal;
-            SharedUsedBytes = shUsed;
-            Notify(nameof(DedicatedBar));
-            Notify(nameof(SharedBar));
-        }
-
-        // 横条要的「使用中 / 已修改 / 备用 / 空余」四段（后两段恒 0，末段是剩余量）
-        public long[] DedicatedBar => new[]
-        {
-            DedicatedUsedBytes, 0L, 0L,
-            Math.Max(0L, DedicatedTotalBytes - DedicatedUsedBytes)
-        };
-
-        public long[] SharedBar => new[]
-        {
-            SharedUsedBytes, 0L, 0L,
-            Math.Max(0L, SharedTotalBytes - SharedUsedBytes)
-        };
-
-        /// <summary>横条里的百分比文字（2026-11-24）。</summary>
-        public string DedicatedPercentText
-            => DedicatedTotalBytes <= 0 ? "" : $"{(DedicatedUsedBytes * 100.0 / DedicatedTotalBytes):F0}%";
-
-        public string SharedPercentText
-            => SharedTotalBytes <= 0 ? "" : $"{(SharedUsedBytes * 100.0 / SharedTotalBytes):F0}%";
-
-        /// <summary>视图在 ApplyTheme 里写入：深色主题下文字恒为白色。</summary>
-        public bool IsDark { get; private set; }
-
-        /// <summary>专门给 XAML 的"要不要白字"：黑夜恒白，白天看是否压在填充上。</summary>
-        public bool DedicatedWhite => IsDark || DedicatedOnFill;
-        public bool SharedWhite => IsDark || SharedOnFill;
-
-        private bool DedicatedOnFill
-            => DedicatedTotalBytes > 0 && DedicatedUsedBytes * 100L / DedicatedTotalBytes >= 45;
-        private bool SharedOnFill
-            => SharedTotalBytes > 0 && SharedUsedBytes * 100L / SharedTotalBytes >= 45;
-
-        internal void SetDark(bool dark)
-        {
-            if (IsDark == dark) return;
-            IsDark = dark;
-            Notify(nameof(IsDark));
-            Notify(nameof(DedicatedWhite));
-            Notify(nameof(SharedWhite));
-        }
-
-        public string DedicatedText
-        {
-            get => _dedicatedText;
-            internal set { if (_dedicatedText != value) { _dedicatedText = value; Notify(nameof(DedicatedText)); } }
-        }
-
-        private string _sharedText = "--";
-        /// <summary>"0.3 / 15.9 GB" — resident non-local bytes over SharedSystemMemory.</summary>
-        public string SharedText
-        {
-            get => _sharedText;
-            internal set { if (_sharedText != value) { _sharedText = value; Notify(nameof(SharedText)); } }
-        }
-
-        // 功耗（2026-11-24）：NVML 读 N 卡；_powerValid=false → 详情页显示 "--"
-        private double _powerWatts;
-        private bool _powerValid;
-        public double PowerWatts
-        {
-            get => _powerValid ? _powerWatts : double.NaN;
-            internal set => SetMeasure(ref _powerWatts, ref _powerValid, value, 0.05,
-                                       nameof(PowerWatts), nameof(PowerText));
-        }
-        public string PowerText => _powerValid ? $"{_powerWatts:F1} W" : "--";
-
-        // 风扇转速 / 显存带宽利用率（2026-11-24 加）：同样用有效位，struct 不能写字段初值
-        private double _fanPercent;
-        private bool _fanValid;
-        public double FanPercent
-        {
-            get => _fanValid ? _fanPercent : double.NaN;
-            internal set => SetMeasure(ref _fanPercent, ref _fanValid, value, 0.5,
-                                       nameof(FanPercent), nameof(FanText));
-        }
-        public string FanText => _fanValid ? $"{_fanPercent:F0}%" : "--";
-
-        private double _memUtilPercent;
-        private bool _memUtilValid;
-        public double MemUtilPercent
-        {
-            get => _memUtilValid ? _memUtilPercent : double.NaN;
-            internal set => SetMeasure(ref _memUtilPercent, ref _memUtilValid, value, 0.5,
-                                       nameof(MemUtilPercent), nameof(MemUtilText));
-        }
-        public string MemUtilText => _memUtilValid ? $"{_memUtilPercent:F0}%" : "--";
-
-        /// <summary>
-        /// 三个「有效标志 + 变化阈值 + 两个通知」的属性写法完全相同，
-        /// 抽成这个方法，各属性只剩一行。
-        /// 语义保持不变：值无效（NaN）时一律记 0 并通知；有效时变化超过阈值才通知。
-        /// </summary>
-        private void SetMeasure(ref double field, ref bool validField, double value,
-                                double threshold, string name, string textName)
-        {
-            bool valid = !double.IsNaN(value);
-            if (validField == valid && (!valid || Math.Abs(field - value) < threshold)) return;
-            field = valid ? value : 0;
-            validField = valid;
-            Notify(name);
-            Notify(textName);
-        }
-
-        private void Notify(string propertyName)
-            => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
-
-    /// <summary>
-    /// GPU temperature display text — the ONE formatter shared by the taskbar temperature
-    /// row and the detail popup's per-adapter 温度 (<see cref="GpuInfo.TemperatureText"/>),
-    /// so the 温度单位 setting reads the same everywhere: "65°C" / "149°F", "--" when there
-    /// is no valid reading. The value stays Celsius in every sampler/snapshot field; this
-    /// is the only place the 华氏度 conversion happens.
-    /// </summary>
-    internal static class GpuTempText
-    {
-        public static string Format(double celsius, bool fahrenheit)
-        {
-            if (double.IsNaN(celsius) || celsius <= 0) return "--";
-            return fahrenheit ? $"{(int)(celsius * 9.0 / 5.0 + 32.0)}°F"
-                              : $"{(int)celsius}°C";
-        }
-    }
-
-    /// <summary>
-    /// A GPU-only sample: whether any adapter exists, the headline utilization (per the
-    /// 显示方式 setting — MAX across adapters by default, Task Manager's sidebar rule),
-    /// its 60-tick history, the headline temperature (per the 温度来源 setting), and the
-    /// per-adapter live metrics (the stable <see cref="GpuInfo"/> objects, updated in place).
-    /// </summary>
-    internal struct GpuSample
-    {
-
-        public bool Available;                  // false → overlay keeps the "--" placeholder
-        public double HeadlinePercent;          // 0–100, per the 显示方式 setting (MetricDisplayMode)
-        public double[] History;                // recent HeadlinePercent (oldest→newest), for the chart
-        public bool TempValid;                  // false → the taskbar temperature row shows "--"
-        public double TempCelsius;              // headline temperature in °C (conversion is display-side)
-        public List<GpuInfo> Gpus;              // per-adapter live metrics
-    }
-
-    /// <summary>
-    /// Samples per-GPU overall utilization / temperature / memory the way Task Manager's
-    /// <c>WdcGpuMonitor</c> does (reversed from Taskmgr.exe — every metric comes from the
-    /// DXCore COM API, dxcore.dll; PDH only backs the Win10 fallbacks listed at the bottom):
-    ///
-    ///   per engine:  QueryState(AdapterEngineRunningTimeMicroseconds, {physIdx, engineIdx})
-    ///                → cumulative busy μs;  engine% = Δbusy / Δwall(QPC) × 100
-    ///   adapter %  = MAX(engine%)                       (Taskmgr's aggregation, NOT a mean)
-    ///   headline % = MAX(adapter%) across adapters      (Taskmgr's sidebar rule) — the
-    ///                default 显示方式; the setting can instead pick the MEAN across
-    ///                adapters or one specific "GPU N" (falling back to MAX while absent)
-    ///   temperature= QueryState(AdapterTemperatureCelsius) → float °C, when the driver
-    ///                supports it (IsQueryStateSupported gates it — Taskmgr hides the row
-    ///                when unsupported; we show "--")
-    ///   dedicated  = QueryState(AdapterMemoryUsageBytes, {physIdx, Dedicated}).resident
-    ///   shared     = QueryState(AdapterMemoryUsageBytes, {physIdx, Shared}).resident
-    ///                (Taskmgr reads RESIDENT for adapter totals, committed only per-process)
-    ///
-    /// The dedicated cap shown as the total replicates Taskmgr's display math:
-    /// DedicatedAdapterMemory + DedicatedSystemMemory, rounded UP to a "nice" unit
-    /// (min(nextPow2(cap/10 − 1), 512 MB) — that's why Task Manager reads "8.0 GB"); an
-    /// integrated adapter with zero dedicated usage reports a 0 total (its memory is all
-    /// shared), matching Task Manager's "0.0 / 0.0 GB".
-    ///
-    /// Enumeration (every 30 ticks, like the disk probe): CreateAdapterList over four
-    /// attributes — the Win11 hardware-type GPU one plus the D3D12/D3D11 GRAPHICS and
-    /// D3D12_CORE_COMPUTE runtime ones (Win10's dxcore matches only the runtime kind;
-    /// a VMware SVGA 3D carries GRAPHICS/CORE_COMPUTE but not the HW-type one) — deduped
-    /// by InstanceLuid, software adapters (IsHardware=false, e.g. Microsoft Basic Render)
-    /// excluded. Each adapter expands to PhysicalAdapterCount nodes (LDA) — one GpuInfo
-    /// per (LUID, physicalIndex). DXCore's event notifications exist but a periodic
-    /// re-probe is simpler and covers the same hot-plug surface.
-    ///
-    /// Win10 fallbacks (dxcore.dll there has no IDXCoreAdapter1 — GetPropertyWithInput —
-    /// and older drivers report the running-time/usage states unsupported; measured on
-    /// 22H2 + VMware SVGA 3D): adapters are fetched as the base IDXCoreAdapter and
-    /// IDXCoreAdapter1 is QI'd per adapter where present; engine count falls back to
-    /// probing the running-time state (indices are contiguous from 0), engine names to
-    /// "Engine N" placeholders that ProcessGpuSampler's PDH engine map backfills with
-    /// real engtypes; utilization falls back to that same PDH map (the per-process
-    /// percentages summed per engine) when the running-time state is unsupported;
-    /// memory falls back to the AdapterMemoryBudget state's currentUsage when the
-    /// memory-usage state is unsupported. <see cref="NeedsPdhEngineData"/> tells
-    /// SystemSampler when the map is needed (Win11 machines never build it).
-    ///
-    /// Degrades silently to Available=false when dxcore.dll is missing (pre-1903) or the
-    /// factory can't be created. Single-threaded (taskbar STA thread), sampled every 1s.
-    /// </summary>
-    internal sealed class GpuSampler
+    internal sealed partial class GpuSampler
     {
         private const int MaxHistory = 60;
         private const int ReenumerateEveryTicks = 30;
         private const int MaxConsecutiveFailures = 3;
         private const int MaxEngineNameChars = 32;   // Taskmgr's own cap ("Engine" fallback when empty)
+        private const int MaxEnginesPerAdapter = 64; // 防御异常 PDH 实例的引擎序号（越界的不属于 DXCore 引擎）
 
         private sealed class EngineEntry
         {
@@ -301,7 +54,7 @@ namespace task_monitor
             public ulong PrevRunningTimeUs;
             public double PrevClockUs;
             public bool HasBaseline;
-            public double Util;                     // this tick, 0–100
+            public double Util;                 // this tick, 0–100
         }
 
         private sealed class AdapterEntry
@@ -310,14 +63,16 @@ namespace task_monitor
             public GpuInfo Info;
             public long Luid;                   // InstanceLuid — keys into the PDH engine map
             public int PhysicalIndex;
-            public int SortOrder;                   // stable tab ordering (GPU 0, GPU 1, …)
+            public int SortOrder;               // stable tab ordering (GPU 0, GPU 1, …)
             public List<EngineEntry> Engines = new List<EngineEntry>();
             public bool EngineTimeSupported;
             public bool MemoryUsageSupported;
             public bool MemoryBudgetSupported;
             public bool TemperatureSupported;
             public bool IsIntegrated;
-            public long DedicatedCapBytes;          // DedicatedAdapterMemory + DedicatedSystemMemory + Taskmgr headroom
+            public bool IsNvidia;               // 按 HardwareIDParts vendorID=0x10DE 或名称兜底
+            public int NvmlIndex = -1;          // NVML 设备索引（nvmlDeviceGetHandleByIndex_v2 的 i）；-1 = 无
+            public long DedicatedCapBytes;      // DedicatedAdapterMemory + DedicatedSystemMemory + Taskmgr headroom
             public int Failures;
         }
 
@@ -368,6 +123,7 @@ namespace task_monitor
                 if (_inBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_inBuf); _inBuf = IntPtr.Zero; }
                 if (_outBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_outBuf); _outBuf = IntPtr.Zero; }
                 if (_nameBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_nameBuf); _nameBuf = IntPtr.Zero; }
+                NvmlInterop.Shutdown();   // 与 nvmlInit_v2 成对（官方引用计数语义）
             }
         }
 
@@ -392,8 +148,8 @@ namespace task_monitor
         /// <param name="tempIndex">The 温度来源 pick for the headline TEMPERATURE: -1 =
         /// 最高温度 (the default — the hottest adapter, mirroring the utilization's 最高利用
         /// default); ≥0 = that "GPU N"'s temperature, with the same absent→max fallback as
-        /// the utilization's Specific mode (a present-but-unsupported adapter stays "--",
-        /// never another adapter's number).</param>
+        /// the utilization's Specific mode. A present-but-unsupported adapter stays
+        /// invalid ("--"), never another adapter's number.</param>
         /// <param name="pdhEngines">ProcessGpuSampler's per-(adapter, engine) totals —
         /// the utilization/name fallback for adapters without the DXCore running-time
         /// state. null when <see cref="NeedsPdhEngineData"/> is false.</param>
@@ -435,7 +191,7 @@ namespace task_monitor
             bool specificFound = false;
             double tempMax = double.NaN;      // hottest valid reading across adapters
             double specificTemp = double.NaN;
-            bool specificTempFound = false;
+            bool specificTempPresent = false; // 选中的 GPU N 在场（不管它有没有温度传感器）
             foreach (var entry in _adapters.Values)
             {
                 utilSum += entry.Info.UtilPercent;
@@ -445,16 +201,13 @@ namespace task_monitor
                     specificUtil = entry.Info.UtilPercent;
                     specificFound = true;
                 }
-                float t = entry.Info.TemperatureCelsius;
-                if (!float.IsNaN(t))
+                if (entry.Info.Index == tempIndex)
                 {
-                    if (double.IsNaN(tempMax) || t > tempMax) tempMax = t;
-                    if (entry.Info.Index == tempIndex)
-                    {
-                        specificTemp = t;
-                        specificTempFound = true;
-                    }
+                    specificTempPresent = true;
+                    specificTemp = entry.Info.TemperatureCelsius;
                 }
+                float t = entry.Info.TemperatureCelsius;
+                if (!float.IsNaN(t) && (double.IsNaN(tempMax) || t > tempMax)) tempMax = t;
             }
 
             double headline;
@@ -474,25 +227,27 @@ namespace task_monitor
             // Headline temperature (设置 → 采样项目 → GPU → 温度来源): the hottest adapter,
             // or the picked "GPU N"'s. An ABSENT pick falls back to the max (the pick
             // survives, same rule as the utilization's Specific mode); a present-but-
-            // unsupported one (NaN) stays invalid → "--". No history — temperature has no
-            // chart, so a pick change has nothing to clear.
+            // unsupported one (NaN) stays invalid → "--".
             bool tempValid;
             double tempCelsius;
-            if (tempIndex >= 0 && specificTempFound)
+            if (tempIndex >= 0)
             {
-                tempValid = !double.IsNaN(specificTemp);
-                tempCelsius = specificTemp;
+                if (specificTempPresent)
+                {
+                    tempValid = !double.IsNaN(specificTemp);
+                    tempCelsius = specificTemp;
+                }
+                else
+                {
+                    tempValid = !double.IsNaN(tempMax);
+                    tempCelsius = tempMax;
+                }
             }
             else
             {
                 tempValid = !double.IsNaN(tempMax);
                 tempCelsius = tempMax;
             }
-
-            // 功耗：NVML 按设备枚举，取第一块 N 卡（读不到 = NaN，界面显示 --）
-            bool powerRead = NvmlInterop.TryReadPower(out double powerWatts);
-            bool fanRead = NvmlInterop.TryReadFanPercent(out double fanPercent);
-            bool memUtilRead = NvmlInterop.TryReadMemoryUtil(out double memUtilPercent);
 
             _history.Enqueue(headline);
             while (_history.Count > MaxHistory) _history.Dequeue();
@@ -502,27 +257,7 @@ namespace task_monitor
             var gpus = new List<GpuInfo>(_adapters.Count);
             var sorted = new List<AdapterEntry>(_adapters.Values);
             sorted.Sort((a, b) => a.SortOrder.CompareTo(b.SortOrder));
-            bool powerAssigned = false;
-            foreach (var entry in sorted)
-            {
-                gpus.Add(entry.Info);
-                bool isNvidia = entry.Info.Name != null
-                                && entry.Info.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (isNvidia && !powerAssigned)
-                {
-                    entry.Info.PowerWatts = powerRead ? powerWatts : double.NaN;
-                    entry.Info.FanPercent = fanRead ? fanPercent : double.NaN;
-                    entry.Info.MemUtilPercent = memUtilRead ? memUtilPercent : double.NaN;
-                    powerAssigned = true;
-                }
-                else
-                {
-                    // 非 N 卡 / 第二块卡：NVML 读到的数字挂不上去，一律不显示
-                    entry.Info.PowerWatts = double.NaN;
-                    entry.Info.FanPercent = double.NaN;
-                    entry.Info.MemUtilPercent = double.NaN;
-                }
-            }
+            foreach (var entry in sorted) gpus.Add(entry.Info);
 
             return new GpuSample
             {
@@ -535,7 +270,7 @@ namespace task_monitor
             };
         }
 
-        // ---------- per-tick: engine running-time deltas + temperature + memory ----------
+        // ---------- per-tick: engine running-time deltas + temperature + memory + NVML ----------
         private void SampleAdapter(AdapterEntry entry,
             IReadOnlyDictionary<(long luid, int phys, int eng), GpuEngineSlice> pdhEngines)
         {
@@ -550,13 +285,21 @@ namespace task_monitor
                 if (entry.EngineTimeSupported)
                 {
                     // The PDH map also backfills the fallback "Engine N" names that
-                    // Win10's dxcore (no GetPropertyWithInput) left behind.
+                    // Win10's dxcore (no GetPropertyWithInput) left behind. 只回填已有引擎，
+                    // 不按 PDH 的引擎序号扩容（多出来的序号不是 DXCore 引擎）。
                     if (pdhEngines != null) ApplyPdhEngineData(entry, pdhEngines, false);
+                    int okEngines = 0;
                     for (int e = 0; e < entry.Engines.Count; e++)
                     {
                         var engine = entry.Engines[e];
                         if (!QueryEngineRunningTime(adapter, entry.PhysicalIndex, e, out ulong runningTimeUs))
-                            throw new COMException("AdapterEngineRunningTimeMicroseconds failed");
+                        {
+                            // 单引擎失败只清这个引擎，不把整卡指标清零/踢掉。
+                            engine.Util = 0;
+                            engine.HasBaseline = false;
+                            continue;
+                        }
+                        okEngines++;
 
                         engine.Util = 0;
                         if (engine.HasBaseline && runningTimeUs >= engine.PrevRunningTimeUs)
@@ -575,6 +318,8 @@ namespace task_monitor
 
                         if (engine.Util > maxUtil) { maxUtil = engine.Util; topEngine = engine.Name; }
                     }
+                    if (entry.Engines.Count > 0 && okEngines == 0)
+                        throw new InvalidOperationException("所有引擎的运行时间查询均失败");
                 }
                 else
                 {
@@ -602,12 +347,9 @@ namespace task_monitor
                 }
                 else
                 {
-                    // DXCore 温度在老卡（Maxwell/Kepler）常不支持，退回 NVML。
-                    // NVML 只读**第一块 NVIDIA** 的温度，所以必须先判本行是 N 卡，
-                    // 否则核显/A 卡那一行会显示成 N 卡的温度。
-                    bool thisIsNvidia = entry.Info.Name != null
-                                        && entry.Info.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (thisIsNvidia && NvmlInterop.TryReadTemperature(out double nvTemp))
+                    // DXCore 温度在老卡（Maxwell/Kepler）常不支持，退回**本卡** NVML 温度（按卡匹配 NVML 设备）。
+                    if (entry.IsNvidia && entry.NvmlIndex >= 0 &&
+                        NvmlInterop.TryReadTemperature(entry.NvmlIndex, out double nvTemp))
                     {
                         entry.Info.TemperatureCelsius = (float)nvTemp;
                         entry.Info.TemperatureText = GpuTempText.Format((float)nvTemp, _tempFahrenheit);
@@ -621,22 +363,41 @@ namespace task_monitor
 
                 // Memory: resident bytes per segment group + Taskmgr's display totals.
                 long dedicatedUsed = 0, sharedUsed = 0;
+                bool dedOk = false, sharedOk = false;
                 if (entry.MemoryUsageSupported)
                 {
-                    QueryMemoryUsage(adapter, entry.PhysicalIndex, DXCoreMemoryType.Dedicated, out dedicatedUsed);
-                    QueryMemoryUsage(adapter, entry.PhysicalIndex, DXCoreMemoryType.Shared, out sharedUsed);
+                    dedOk = QueryMemoryUsage(adapter, entry.PhysicalIndex, DXCoreSegmentGroup.Local, out dedicatedUsed);
+                    sharedOk = QueryMemoryUsage(adapter, entry.PhysicalIndex, DXCoreSegmentGroup.NonLocal, out sharedUsed);
                 }
-                else if (entry.MemoryBudgetSupported)
+                if ((!dedOk || !sharedOk) && entry.MemoryBudgetSupported)
                 {
                     // Drivers predating the memory-usage state (same Win10 set as above):
                     // the budget state's currentUsage is the closest committed figure.
-                    QueryMemoryBudget(adapter, entry.PhysicalIndex, DXCoreMemoryType.Dedicated, out dedicatedUsed);
-                    QueryMemoryBudget(adapter, entry.PhysicalIndex, DXCoreMemoryType.Shared, out sharedUsed);
+                    if (!dedOk) QueryMemoryBudget(adapter, entry.PhysicalIndex, DXCoreSegmentGroup.Local, out dedicatedUsed);
+                    if (!sharedOk) QueryMemoryBudget(adapter, entry.PhysicalIndex, DXCoreSegmentGroup.NonLocal, out sharedUsed);
                 }
                 long dedicatedTotal = entry.IsIntegrated && dedicatedUsed == 0 ? 0 : entry.DedicatedCapBytes;
                 entry.Info.DedicatedText = $"{ToGb(dedicatedUsed)} / {ToGb(dedicatedTotal)} GB";
                 entry.Info.SharedText = $"{ToGb(sharedUsed)} / {ToGb(entry.Info.SharedTotalBytes)} GB";
                 entry.Info.SetMemoryBytes(dedicatedUsed, dedicatedTotal, sharedUsed);
+
+                // NVML（按卡）：功耗 / 风扇 / 显存活动（DXCore/PDH 不提供）。
+                if (entry.IsNvidia && entry.NvmlIndex >= 0)
+                {
+                    entry.Info.PowerWatts = NvmlInterop.TryReadPower(entry.NvmlIndex, out double watts)
+                        ? watts : double.NaN;
+                    entry.Info.FanPercent = NvmlInterop.TryReadFanPercent(entry.NvmlIndex, out double fan)
+                        ? fan : double.NaN;
+                    entry.Info.MemActivityPercent = NvmlInterop.TryReadMemoryActivity(entry.NvmlIndex, out double memAct)
+                        ? memAct : double.NaN;
+                }
+                else
+                {
+                    // 非 N 卡 / 未匹配到 NVML 设备：不显示别卡的数据
+                    entry.Info.PowerWatts = double.NaN;
+                    entry.Info.FanPercent = double.NaN;
+                    entry.Info.MemActivityPercent = double.NaN;
+                }
 
                 entry.Failures = 0;
             }
@@ -648,7 +409,7 @@ namespace task_monitor
                 entry.Failures++;
                 // 只在消息里带 HRESULT，不贴堆栈：这是驱动重置/热插拔的正常瞬态，
                 // 堆栈对用户没有意义（实测驱动更新时只出现一次，但占 4 行）。
-                string hrCode = ex is System.Runtime.InteropServices.COMException ce
+                string hrCode = ex is COMException ce
                     ? $"0x{(uint)ce.HResult:X8}" : ex.GetType().Name;
                 Logger.WarnOnce($"gpu-query-{entry.Info.TabTitle}",
                     $"GPU 适配器（{entry.Info.TabTitle}）DXCore 查询失败（{hrCode}，热插拔/驱动重置？）——指标归零");
@@ -656,69 +417,10 @@ namespace task_monitor
                 entry.Info.TopEngineText = "--";
                 entry.Info.TemperatureCelsius = float.NaN;   // never a stale reading on the row
                 entry.Info.TemperatureText = "--";
+                entry.Info.PowerWatts = double.NaN;
+                entry.Info.FanPercent = double.NaN;
+                entry.Info.MemActivityPercent = double.NaN;
             }
-        }
-
-        // ---------- DXCore scalar queries (small reusable buffers, no per-call allocation) ----------
-        private bool QueryEngineRunningTime(IDXCoreAdapter adapter, int physIndex, int engineIndex, out ulong runningTimeUs)
-        {
-            runningTimeUs = 0;
-            Marshal.WriteInt32(_inBuf, 0, physIndex);
-            Marshal.WriteInt32(_inBuf, 4, engineIndex);
-            Marshal.WriteInt32(_inBuf, 8, 0);   // processId — unused for the adapter-level state
-            int hr = adapter.QueryState(DXCoreAdapterState.AdapterEngineRunningTimeMicroseconds,
-                (UIntPtr)12, _inBuf, (UIntPtr)8, _outBuf);
-            if (hr < 0) return false;
-            runningTimeUs = (ulong)Marshal.ReadInt64(_outBuf);
-            return true;
-        }
-
-        private bool QueryMemoryUsage(IDXCoreAdapter adapter, int physIndex, DXCoreMemoryType type, out long residentBytes)
-        {
-            residentBytes = 0;
-            Marshal.WriteInt32(_inBuf, 0, physIndex);
-            Marshal.WriteInt32(_inBuf, 4, (int)type);
-            int hr = adapter.QueryState(DXCoreAdapterState.AdapterMemoryUsageBytes,
-                (UIntPtr)8, _inBuf, (UIntPtr)16, _outBuf);
-            if (hr < 0) return false;
-            // DXCoreMemoryUsage { committed, resident } — Taskmgr displays RESIDENT for
-            // adapter totals (committed is only used for its per-process column).
-            residentBytes = Marshal.ReadInt64(_outBuf, 8);
-            if (residentBytes < 0) residentBytes = 0;
-            return true;
-        }
-
-        private bool QueryMemoryBudget(IDXCoreAdapter adapter, int physIndex, DXCoreMemoryType type, out long currentUsage)
-        {
-            currentUsage = 0;
-            Marshal.WriteInt32(_inBuf, 0, physIndex);   // DXCoreAdapterMemoryBudgetNodeSegmentGroup.nodeIndex
-            Marshal.WriteInt32(_inBuf, 4, (int)type);   // segmentGroup — DXCoreMemoryType's values
-            int hr = adapter.QueryState(DXCoreAdapterState.AdapterMemoryBudget,
-                (UIntPtr)8, _inBuf, (UIntPtr)32, _outBuf);
-            if (hr < 0) return false;
-            // DXCoreAdapterMemoryBudget { budget, currentUsage, availableForReservation, currentReservation }
-            currentUsage = Marshal.ReadInt64(_outBuf, 8);
-            if (currentUsage < 0) currentUsage = 0;
-            return true;
-        }
-
-        private bool QueryTemperature(IDXCoreAdapter adapter, int physIndex, out float celsius)
-        {
-            celsius = 0;
-            Marshal.WriteInt32(_inBuf, 0, physIndex);
-            int hr = adapter.QueryState(DXCoreAdapterState.AdapterTemperatureCelsius,
-                (UIntPtr)4, _inBuf, (UIntPtr)4, _outBuf);
-            if (hr < 0) return false;
-            celsius = BitConverter.ToSingle(BitConverter.GetBytes(Marshal.ReadInt32(_outBuf)), 0);
-            return true;
-        }
-
-        private double NowMicroseconds()
-        {
-            if (_qpcFreq == 0) DxCoreInterop.QueryPerformanceFrequency(out _qpcFreq);
-            DxCoreInterop.QueryPerformanceCounter(out long qpc);
-            // μs, as a double (53-bit mantissa ≈ 285 years at μs resolution — no overflow).
-            return qpc * 1_000_000.0 / _qpcFreq;
         }
 
         // Applies the PDH per-(adapter, engine) map (ProcessGpuSampler.EngineMap) to one
@@ -726,7 +428,8 @@ namespace task_monitor
         // GetPropertyWithInput, so enumeration couldn't fetch real names), and — for
         // drivers without the engine-running-time state — sets the utilization itself
         // (fillUtils). PDH eng ordinals and DXCore engine indices are both D3DKMT node
-        // ordinals, so they match 1:1.
+        // ordinals, so they match 1:1 — but a mismatched/abnormal ordinal must never throw
+        // or expand an adapter's engine list without bound.
         private static void ApplyPdhEngineData(AdapterEntry entry,
             IReadOnlyDictionary<(long luid, int phys, int eng), GpuEngineSlice> pdhEngines, bool fillUtils)
         {
@@ -734,6 +437,10 @@ namespace task_monitor
             {
                 if (kv.Key.luid != entry.Luid || kv.Key.phys != entry.PhysicalIndex) continue;
                 int eng = kv.Key.eng;
+                if (eng < 0 || eng >= MaxEnginesPerAdapter) continue;
+                // 名称回填（DXCore 运行时间可用）只作用于 DXCore 已经确认存在的引擎；
+                // 不在 PDH 里“创造”不存在的引擎，否则下一拍 QueryEngineRunningTime 必失败。
+                if (!fillUtils && eng >= entry.Engines.Count) continue;
                 while (entry.Engines.Count <= eng)
                     entry.Engines.Add(new EngineEntry { Name = $"Engine {entry.Engines.Count}", NameIsFallback = true });
                 var engine = entry.Engines[eng];
@@ -744,285 +451,6 @@ namespace task_monitor
                 }
                 if (fillUtils) engine.Util = kv.Value.Util;
             }
-        }
-
-        private void Reenumerate()
-        {
-            try
-            {
-                DxCoreInterop.EnsureComApartment();
-                if (_factory == null)
-                {
-                    var iid = DxCoreInterop.IID_IDXCoreAdapterFactory;
-                    int hr = DxCoreInterop.DXCoreCreateAdapterFactory(ref iid, out _factory);
-                    if (hr < 0 || _factory == null)
-                    {
-                        _dxcoreUnavailable = true;
-                        Logger.Warn($"DXCoreCreateAdapterFactory 失败 hr=0x{hr:X8}——GPU 适配器级指标不可用，覆盖层显示 --");
-                        return;
-                    }
-                }
-
-                var seen = new HashSet<(long, int)>();
-                // Four passes, deduped by LUID: the hardware-type GPU attribute matches
-                // on Win11 only (Win10's CreateAdapterList returns an empty list for it),
-                // so the D3D runtime attributes are what finds GPUs on Win10 — e.g. a
-                // VMware SVGA 3D carries D3D12_GRAPHICS/CORE_COMPUTE but not HW-type GPU.
-                EnumerateList(DxCoreInterop.AttributeGpu, seen);
-                EnumerateList(DxCoreInterop.AttributeD3D12Graphics, seen);
-                EnumerateList(DxCoreInterop.AttributeD3D11Graphics, seen);
-                EnumerateList(DxCoreInterop.AttributeD3D12CoreCompute, seen);
-
-                // Drop adapters that vanished since the last enumeration.
-                var gone = new List<(long, int)>();
-                foreach (var key in _adapters.Keys)
-                    if (!seen.Contains(key)) gone.Add(key);
-                foreach (var key in gone) RemoveAdapter(key);
-
-                // (Re)number the tabs in a stable order — Task Manager's "GPU 0", "GPU 1".
-                var ordered = new List<(long luid, int phys)>(_adapters.Keys);
-                ordered.Sort();
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    var entry = _adapters[ordered[i]];
-                    entry.SortOrder = i;
-                    entry.Info.TabTitle = $"GPU {i}";
-                    entry.Info.Index = i;   // the 显示方式 "特定 GPU" setting picks by this number
-                }
-
-                // Whether ProcessGpuSampler must build its per-(adapter, engine) PDH map:
-                // an adapter without the running-time state draws utilization from it,
-                // and one enumerated without IDXCoreAdapter1 (Win10) takes engine names
-                // from it. Recomputed here (not per tick) — the need only changes with
-                // the adapter set.
-                bool need = false;
-                foreach (var e in _adapters.Values)
-                    if (!e.EngineTimeSupported || e.Engines.Exists(en => en.NameIsFallback)) { need = true; break; }
-                NeedsPdhEngineData = need;
-            }
-            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException)
-            {
-                _dxcoreUnavailable = true;   // pre-1903 Windows — no dxcore.dll at all
-                Logger.Warn("dxcore.dll 或其导出缺失（1903 之前的 Windows）——GPU 指标降级为 --", ex);
-            }
-            catch (Exception ex)
-            {
-                // Any COM failure here: keep the current adapter set and retry next cycle.
-                Logger.WarnOnce("dxcore-enum", "DXCore 适配器枚举失败（保留现有适配器集，下周期重试）", ex);
-            }
-        }
-
-        private void EnumerateList(Guid attribute, HashSet<(long, int)> seen)
-        {
-            var listIid = DxCoreInterop.IID_IDXCoreAdapterList;
-            // CreateAdapterList takes a raw const GUID* — hand it a buffer holding the
-            // attribute bytes (array marshaling would pass metadata, not the GUID).
-            byte[] guidBytes = attribute.ToByteArray();
-            IntPtr attrBuf = Marshal.AllocHGlobal(16);
-            IDXCoreAdapterList list = null;
-            try
-            {
-                Marshal.Copy(guidBytes, 0, attrBuf, 16);
-                int hrList = _factory.CreateAdapterList(1, attrBuf, ref listIid, out list);
-                if (hrList < 0 || list == null) return;
-
-                uint count = list.GetAdapterCount();
-                for (uint i = 0; i < count; i++)
-                {
-                    // Always fetch the BASE IDXCoreAdapter: Win10's dxcore.dll does not
-                    // implement IDXCoreAdapter1 (QI → E_NOINTERFACE — fetching it directly
-                    // here found zero adapters on every Win10 machine). GetPropertyWithInput
-                    // (engine count/names) is QI'd separately in CreateEntry where present.
-                    var adapterIid = DxCoreInterop.IID_IDXCoreAdapter;
-                    IDXCoreAdapter probe = null;
-                    try
-                    {
-                        int hr = list.GetAdapter(i, ref adapterIid, out probe);
-                        if (hr < 0 || probe == null) continue;
-                        if (!probe.IsValid() || !GetByteProperty(probe, DXCoreAdapterProperty.IsHardware))
-                            continue;   // software device (Basic Render) — Taskmgr filters it too
-
-                        long luid = GetInt64Property(probe, DXCoreAdapterProperty.InstanceLuid);
-                        if (luid == 0) continue;   // LUID query failed — never dedupe onto key 0
-                        int physicalCount = Math.Max(1, GetInt32Property(probe, DXCoreAdapterProperty.PhysicalAdapterCount));
-                        for (int phys = 0; phys < physicalCount; phys++)
-                        {
-                            var key = (luid, phys);
-                            seen.Add(key);
-                            if (_adapters.ContainsKey(key)) continue;   // already tracked — keep RCW + baselines
-
-                            // Every entry owns its OWN RCW (one fresh GetAdapter reference) so
-                            // RemoveAdapter can release it independently — matters for LDA
-                            // devices where several entries share one underlying adapter.
-                            IDXCoreAdapter owned = null;
-                            hr = list.GetAdapter(i, ref adapterIid, out owned);
-                            if (hr < 0 || owned == null) continue;
-                            try
-                            {
-                                _adapters[key] = CreateEntry(owned, luid, phys);
-                                owned = null;   // ownership moved to the entry
-                            }
-                            finally { if (owned != null) Marshal.ReleaseComObject(owned); }
-                        }
-                    }
-                    finally
-                    {
-                        if (probe != null) Marshal.ReleaseComObject(probe);
-                    }
-                }
-            }
-            finally
-            {
-                if (list != null) Marshal.ReleaseComObject(list);
-                Marshal.FreeHGlobal(attrBuf);
-            }
-        }
-
-        private AdapterEntry CreateEntry(IDXCoreAdapter adapter, long luid, int phys)
-        {
-            string name = GetStringProperty(adapter, DXCoreAdapterProperty.DriverDescription);
-            if (string.IsNullOrEmpty(name)) name = $"GPU (LUID {luid:X})";
-
-            long dedicated = GetInt64Property(adapter, DXCoreAdapterProperty.DedicatedAdapterMemory);
-            long dedicatedSystem = GetInt64Property(adapter, DXCoreAdapterProperty.DedicatedSystemMemory);
-            long shared = GetInt64Property(adapter, DXCoreAdapterProperty.SharedSystemMemory);
-            long cap = ApplyTaskmgrCapRounding(dedicated + dedicatedSystem);
-
-            var entry = new AdapterEntry
-            {
-                Adapter = adapter,
-                Luid = luid,
-                Info = new GpuInfo(name, Math.Max(0, shared)),
-                PhysicalIndex = phys,
-                EngineTimeSupported = adapter.IsQueryStateSupported(DXCoreAdapterState.AdapterEngineRunningTimeMicroseconds),
-                MemoryUsageSupported = adapter.IsQueryStateSupported(DXCoreAdapterState.AdapterMemoryUsageBytes),
-                MemoryBudgetSupported = adapter.IsQueryStateSupported(DXCoreAdapterState.AdapterMemoryBudget),
-                TemperatureSupported = adapter.IsQueryStateSupported(DXCoreAdapterState.AdapterTemperatureCelsius),
-                IsIntegrated = GetByteProperty(adapter, DXCoreAdapterProperty.IsIntegrated),
-                DedicatedCapBytes = cap,
-            };
-
-            // Engine count + names: GetPropertyWithInput lives on IDXCoreAdapter1, which
-            // Win10's dxcore.dll doesn't implement — null there (the `as` QI fails with
-            // E_NOINTERFACE; same RCW, released with the entry, never separately).
-            // Without it, count engines by probing the running-time state (indices are
-            // contiguous from 0) and let the PDH map backfill real names at sample time.
-            // If even that state is unsupported (e.g. VMware SVGA 3D), the engines show
-            // up via the PDH map once sampling starts.
-            var adapter1 = adapter as IDXCoreAdapter1;
-            if (adapter1 != null)
-            {
-                int engineCount = GetEngineCount(adapter1, phys);
-                for (int e = 0; e < engineCount; e++)
-                    entry.Engines.Add(new EngineEntry { Name = GetEngineName(adapter1, phys, e) });
-            }
-            else if (entry.EngineTimeSupported)
-            {
-                const int maxProbeEngines = 64;   // bounds a driver that never errors
-                for (int e = 0; e < maxProbeEngines; e++)
-                {
-                    if (!QueryEngineRunningTime(adapter, phys, e, out _)) break;
-                    entry.Engines.Add(new EngineEntry { Name = $"Engine {e}", NameIsFallback = true });
-                }
-            }
-            // One line per adapter per process lifetime (enumeration only ADDs new keys) —
-            // same discovery-log contract as DiskSampler's PhysicalDrive line; the source
-            // note names the Win10 fallback in play so future log reads explain the data.
-            string source = adapter1 != null ? "DXCore"
-                : entry.EngineTimeSupported ? "DXCore（无 IDXCoreAdapter1，引擎名经 PDH 回填）"
-                : "PDH 引擎映射（驱动不支持 DXCore 运行时间状态）";
-            Logger.Info($"发现 GPU（{name}，引擎 {entry.Engines.Count} 个，利用率源 {source}）——纳入每 tick 采样");
-            return entry;
-        }
-
-        private void RemoveAdapter((long, int) key)
-        {
-            if (!_adapters.TryGetValue(key, out var entry)) return;
-            _adapters.Remove(key);
-            if (entry.Adapter != null) Marshal.ReleaseComObject(entry.Adapter);
-        }
-
-        // ---------- DXCore property helpers (enumeration-time only) ----------
-        private long GetInt64Property(IDXCoreAdapter adapter, DXCoreAdapterProperty property)
-        {
-            int hr = adapter.GetProperty(property, (UIntPtr)8, _outBuf);
-            return hr < 0 ? 0 : Marshal.ReadInt64(_outBuf);
-        }
-
-        // uint32 properties (PhysicalAdapterCount) — queried with their exact size, like Taskmgr.
-        private int GetInt32Property(IDXCoreAdapter adapter, DXCoreAdapterProperty property)
-        {
-            int hr = adapter.GetProperty(property, (UIntPtr)4, _outBuf);
-            return hr < 0 ? 0 : Marshal.ReadInt32(_outBuf);
-        }
-
-        private bool GetByteProperty(IDXCoreAdapter adapter, DXCoreAdapterProperty property)
-        {
-            int hr = adapter.GetProperty(property, (UIntPtr)1, _outBuf);
-            return hr >= 0 && Marshal.ReadByte(_outBuf) != 0;
-        }
-
-        private string GetStringProperty(IDXCoreAdapter adapter, DXCoreAdapterProperty property)
-        {
-            int hr = adapter.GetPropertySize(property, out UIntPtr size);
-            if (hr < 0 || size == UIntPtr.Zero || (ulong)size > 4096) return null;
-            IntPtr buf = Marshal.AllocHGlobal(new IntPtr((long)(ulong)size));
-            try
-            {
-                Marshal.WriteByte(buf, (byte)0);   // keep it terminated even if the driver writes nothing
-                hr = adapter.GetProperty(property, size, buf);
-                // DXCore DriverDescription is a single-byte (ANSI) string, NOT UTF-16.
-                return hr < 0 ? null : Marshal.PtrToStringAnsi(buf);
-            }
-            finally { Marshal.FreeHGlobal(buf); }
-        }
-
-        private int GetEngineCount(IDXCoreAdapter1 adapter, int physIndex)
-        {
-            Marshal.WriteInt32(_inBuf, 0, physIndex);
-            int hr = adapter.GetPropertyWithInput(DXCoreAdapterProperty.AdapterEngineCount,
-                (UIntPtr)4, _inBuf, (UIntPtr)4, _outBuf);
-            return hr < 0 ? 0 : Math.Max(0, Marshal.ReadInt32(_outBuf));
-        }
-
-        private string GetEngineName(IDXCoreAdapter1 adapter, int physIndex, int engineIndex)
-        {
-            // DXCoreEngineNamePropertyInput { {physIdx, engineIdx}, uint32 length, wchar_t* buffer }
-            Marshal.WriteInt32(_inBuf, 0, physIndex);
-            Marshal.WriteInt32(_inBuf, 4, engineIndex);
-            Marshal.WriteInt32(_inBuf, 8, MaxEngineNameChars);
-            Marshal.WriteIntPtr(_inBuf, 16, _nameBuf);   // 8-align: pointer lands at +16 on x64
-            Marshal.WriteInt64(_nameBuf, 0, 0);          // zero-terminated even if the driver writes nothing
-            int hr = adapter.GetPropertyWithInput(DXCoreAdapterProperty.AdapterEngineName,
-                (UIntPtr)24, _inBuf, (UIntPtr)4, _outBuf);
-            string name = hr < 0 ? null : Marshal.PtrToStringUni(_nameBuf);
-            return string.IsNullOrEmpty(name) ? "Engine" : name;   // Taskmgr's fallback
-        }
-
-        // Taskmgr's dedicated-cap display math (FillAdapterProperties): round the raw
-        // dedicated total UP to a multiple of min(nextPow2(cap/10 − 1), 512 MB) so the UI
-        // reads "8.0 GB" instead of the raw byte count.
-        private static long ApplyTaskmgrCapRounding(long capBytes)
-        {
-            if (capBytes <= 10) return capBytes;
-            ulong cap = (ulong)capBytes;
-            ulong unit = NextPow2GreaterThan(cap / 10 - 1);
-            const ulong maxUnit = 512UL * 1024 * 1024;
-            if (unit == 0 || unit > maxUnit) unit = maxUnit;
-            ulong rounded = cap % unit == 0 ? cap : (cap / unit + 1) * unit;
-            return rounded > long.MaxValue ? capBytes : (long)rounded;
-        }
-
-        private static ulong NextPow2GreaterThan(ulong x)
-        {
-            x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16; x |= x >> 32;
-            return x + 1;
-        }
-
-        private static string ToGb(long bytes)
-        {
-            if (bytes < 0) bytes = 0;
-            return (bytes / (1024.0 * 1024 * 1024)).ToString("F1");
         }
     }
 }

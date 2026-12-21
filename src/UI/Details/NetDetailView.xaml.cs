@@ -246,9 +246,35 @@ namespace task_monitor
             string reach = ComputeReach(info);
             if (ReachStateText.Text != reach) ReachStateText.Text = reach;
 
+            // A+C：断网时隐藏图表宿主与连接表，改显占位提示 + 断开计时；恢复联网自动显示。
+            // 2026-12-14：用 PhysicalNetwork（只看物理网卡），不用 GetIsNetworkAvailable()
+            // —— VMnet/代理 TUN 恒 Up 时后者一直 true，断 Wi-Fi 要等约 30 秒才断。
+            bool netUpNow = PhysicalNetwork.IsUp;
+            bool disconnected = !netUpNow;
+            if (disconnected)
+            {
+                if (!_wasDisconnected) { _wasDisconnected = true; _disconnectedSince = DateTime.UtcNow; }
+                var dur = DateTime.UtcNow - _disconnectedSince;
+                if (dur < TimeSpan.Zero) dur = TimeSpan.Zero;
+                DisconnectTimer.Text = $"已断开 {(int)dur.TotalHours:00}:{dur.Minutes:00}:{dur.Seconds:00}（自 {_disconnectedSince.ToLocalTime():HH:mm:ss} 起）";
+                if (ChartHost.Visibility != Visibility.Collapsed) ChartHost.Visibility = Visibility.Collapsed;
+                if (BandGrid.Visibility != Visibility.Collapsed) BandGrid.Visibility = Visibility.Collapsed;
+                if (DisconnectPanel.Visibility != Visibility.Visible) DisconnectPanel.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _wasDisconnected = false;
+                if (ChartHost.Visibility != Visibility.Visible) ChartHost.Visibility = Visibility.Visible;
+                if (BandGrid.Visibility != Visibility.Visible) BandGrid.Visibility = Visibility.Visible;
+                if (DisconnectPanel.Visibility != Visibility.Collapsed) DisconnectPanel.Visibility = Visibility.Collapsed;
+            }
+
             // 状态区三行：① 三态 ② WiFi 名称（读不到就整行隐藏，原因在「连接」悬停里）
             // ③ 代理提示（仅经代理时）。值不变不赋值，避免每秒重排。
-            bool isWifi = info.ConnectionType != null
+            // 2026-12-14：断网时 NetInfo 里的 ConnectionType/Ssid/ShowRefreshHint 可能仍是
+            // 断网前的缓存（NetInfo 轮询/缓存清理滞后，实测滞留 30+ 秒）——这两行直接跟物理
+            // 链路走：已断开就立刻隐藏，恢复后等快照回填再显示。
+            bool isWifi = !disconnected && info.ConnectionType != null
                           && info.ConnectionType.IndexOf("WLAN", StringComparison.OrdinalIgnoreCase) >= 0;
 
             string ssidLine = isWifi && !string.IsNullOrEmpty(info.Ssid) ? "WiFi：" + info.Ssid : null;
@@ -262,7 +288,7 @@ namespace task_monitor
                 if (SsidText.Visibility != Visibility.Visible) SsidText.Visibility = Visibility.Visible;
             }
 
-            Visibility proxyVis = info.ShowRefreshHint ? Visibility.Visible : Visibility.Collapsed;
+            Visibility proxyVis = !disconnected && info.ShowRefreshHint ? Visibility.Visible : Visibility.Collapsed;
             if (ProxyHintText.Visibility != proxyVis) ProxyHintText.Visibility = proxyVis;
             UpdatePublicIpChangeMark(info);
             // Full-width v6 row: absent (no v6 connectivity / lookup pending) → the whole
@@ -306,375 +332,6 @@ namespace task_monitor
             for (int i = 0; i < cap; i++)
                 arr[i] = i < cap - count ? (double?)null : hist[i - (cap - count)];
             return arr;
-        }
-
-        // ---------- Connection info band ----------
-
-        // 连接 cell: the type with the SSID in parens — "WLAN (ExampleSSID)" /
-        // "有线" / "未连接".
-        // 检测到隧道网卡（VPN / 代理 TUN）时追加「经代理」：统计口径仍是物理网卡，
-        // 数字里含代理的加密开销，与运营商账单对不上时这是第一嫌疑人 —— 先告知，少一轮排查。
-        // 没开代理就一个字都不加，不做常驻提示。
-        private static string BuildConnText(NetInfo info)
-        {
-            if (string.IsNullOrEmpty(info.ConnectionType)) return "未连接";
-            string core = string.IsNullOrEmpty(info.Ssid)
-                ? info.ConnectionType
-                : $"{info.ConnectionType} ({info.Ssid})";
-            return string.IsNullOrEmpty(info.ProxyNote) ? core : core + " · 经代理";
-        }
-
-        // 悬挂在「连接」格上的完整解释：只在有隧道网卡时补充，否则沿用原有文案。
-        /// <summary>
-        /// 「连接」格的悬停提示：**每项一行**（原来拼成一段，长到看不清）。
-        /// 顺序：连接 / 代理 / 网卡 / 名称读不到的原因。
-        /// </summary>
-        private static string BuildConnTip(NetInfo info, string connText, string adapterName)
-        {
-            var lines = new System.Collections.Generic.List<string> { connText };
-
-            if (!string.IsNullOrEmpty(info.ProxyNote))
-            {
-                // ProxyNote 可能自带「系统代理」前缀，别再加一次（截图里出现过
-                // "系统代理 系统代理 127.0.0.1:17600"）。
-                bool hasPrefix = info.ProxyNote.StartsWith("系统代理", StringComparison.Ordinal);
-                bool tun = !hasPrefix;
-                string note = hasPrefix
-                    ? info.ProxyNote
-                    : (tun ? "隧道网卡 " : "系统代理 ") + info.ProxyNote;
-                lines.Add("代理：" + note + "（流量统计的是物理网卡）");
-            }
-
-            if (!string.IsNullOrEmpty(adapterName)) lines.Add("网卡：" + adapterName);
-
-            bool wifiNoName = string.IsNullOrEmpty(info.Ssid) && info.ConnectionType != null
-                              && info.ConnectionType.IndexOf("WLAN", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (wifiNoName)
-                lines.Add("WiFi 名称读不到：Windows 位置服务没打开（设置 → 隐私和安全性 → 位置 → 打开「位置服务」）");
-
-            return string.Join(Environment.NewLine, lines);
-        }
-
-        // A labeled cell (标签：值) whose value can be absent: absent → the whole cell
-        // collapses — no hole, no "—". (The Wi-Fi-only cells collapsing is what gives
-        // wired its compact band.)
-        private static void SetCell(TextBlock cell, Run valueRun, string value)
-        {
-            bool has = !string.IsNullOrEmpty(value);
-            valueRun.Text = has ? value : "";
-            cell.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        // 频段 cell: band and channel width share one phrase ("5 GHz · 80 MHz"); either
-        // half may be unknown on its own (6 GHz width is not parsed, roam-edge BSS miss…).
-        private static string BandAndWidth(NetInfo info)
-        {
-            if (string.IsNullOrEmpty(info.WifiBand)) return info.WifiChannelWidth;
-            return string.IsNullOrEmpty(info.WifiChannelWidth)
-                ? info.WifiBand
-                : info.WifiBand + " · " + info.WifiChannelWidth;
-        }
-
-        // Negotiated link rate in bits/s (NOT bytes — NetRateFormatter doesn't apply).
-
-        /// <summary>「标准」悬停提示：给这一代 Wi-Fi 的协议名与一句话说明。</summary>
-        private static string BuildStdTip(string standard)
-        {
-            if (string.IsNullOrEmpty(standard))
-                return "Wi-Fi 协议标准（Wi-Fi 4 / 5 / 6 / 6E / 7）"
-                     + Environment.NewLine + "由驱动上报；未连接无线时不显示";
-            if (standard.IndexOf("be", StringComparison.OrdinalIgnoreCase) >= 0)
-                return standard + Environment.NewLine + "802.11be：2.4 / 5 / 6 GHz，理论最高约 46 Gbps";
-            if (standard.IndexOf("6E", StringComparison.OrdinalIgnoreCase) >= 0)
-                return standard + Environment.NewLine + "802.11ax 的 6 GHz 版本：信道干净、干扰少";
-            if (standard.IndexOf("Wi-Fi 6", StringComparison.OrdinalIgnoreCase) >= 0)
-                return standard + Environment.NewLine + "802.11ax：2.4 / 5 GHz，理论最高约 9.6 Gbps";
-            if (standard.IndexOf("Wi-Fi 5", StringComparison.OrdinalIgnoreCase) >= 0)
-                return standard + Environment.NewLine + "802.11ac：仅 5 GHz，理论最高约 3.5 Gbps";
-            if (standard.IndexOf("Wi-Fi 4", StringComparison.OrdinalIgnoreCase) >= 0)
-                return standard + Environment.NewLine
-                     + "802.11n：2.4 / 5 GHz，理论最高 600 Mbps" + Environment.NewLine
-                     + "目前仍在用的最低一档；再早的 802.11a / b / g 已少见";
-            return standard + Environment.NewLine + "较早的无线标准（802.11a / b / g 等），带宽通常较低";
-        }
-
-
-        // Rx/Tx shown as one number when they match (the common case), else 接收/发送.
-        /// <summary>「链路」悬停提示：只给链路规格的数值本身（实时流量在右上角 ↑↓，这里不重复）。</summary>
-        private static string BuildLinkTip(NetInfo info, SystemSnapshot s)
-        {
-            string link = FormatLinkRate(info.LinkRxBps, info.LinkTxBps);
-            // 数字与单位随每次采样刷新（1352 Mbps ↔ 1.2 Gbps 会跟着变）。
-            return string.IsNullOrEmpty(link)
-                ? "链路速率：读不到（驱动未上报）"
-                : "链路速率：" + link + "（网卡协商值）";
-        }
-
-        /// <summary>「频段」悬停提示：给"格子的完整原文（不截断）+ 一句说明"，
-        /// 不再逐项重复标签（2026-12-01 实测）。</summary>
-        private static string BuildBandTip(NetInfo info, SystemSnapshot s)
-        {
-            string full = BandAndWidth(info);
-            if (info.WifiSignalQuality > 0)
-            {
-                string lvl = SignalLevelText(info.WifiSignalQuality);
-                full = string.IsNullOrEmpty(full)
-                    ? "信号 " + lvl + "（" + info.WifiSignalQuality + "%）"
-                    : full + " · 信号 " + lvl + "（" + info.WifiSignalQuality + "%）";
-            }
-            if (string.IsNullOrEmpty(full)) full = "未连接无线网络";
-            return full + Environment.NewLine
-                 + "2.4 GHz 穿墙好、速率低；5 / 6 GHz 速率高、穿墙差";
-        }
-
-        /// <summary>信号三档：≥70 强 / 40~69 中 / &lt;40 弱（驱动上报的 0–100）。</summary>
-        private static string SignalLevelText(int quality)
-            => quality >= 70 ? "强" : quality >= 40 ? "中" : "弱";
-
-        private static string FormatLinkRate(long rxBps, long txBps)
-        {
-            if (rxBps <= 0 && txBps <= 0) return null;
-            if (rxBps == txBps) return FormatBitsPerSec(rxBps);
-            // 2026-12-01：驱动常只报一侧（另一侧为 0），原来会显示 "2147 Gbps/0 bps"。
-            // 链路速率通常对称，只显示有值的那一侧。
-            if (rxBps <= 0) return FormatBitsPerSec(txBps);
-            if (txBps <= 0) return FormatBitsPerSec(rxBps);
-            return FormatBitsPerSec(rxBps) + "/" + FormatBitsPerSec(txBps);
-        }
-
-        private static string FormatBitsPerSec(long bps)
-        {
-            if (bps >= 1_000_000_000L) return (bps / 1e9).ToString("0.##") + " Gbps";   // 1 / 2.5 Gbps
-            if (bps >= 1_000_000L) return (bps / 1e6).ToString("0.#") + " Mbps";        // 866.7 / 1201 Mbps
-            if (bps >= 1_000L) return (bps / 1e3).ToString("0") + " Kbps";
-            return bps + " bps";
-        }
-
-        /// <summary>延迟文本：无前缀 = ICMP 实测；~ = 沿用上次值；≈ = ICMP 被拦、用 TCP 443 量的。</summary>
-        private static string FormatRtt(long ms, bool stale = false, bool viaTcp = false)
-        {
-            if (ms < 0) return "—";
-            string v = ms == 0 ? "<1 ms" : ms + " ms";
-            if (viaTcp) return "≈" + v;
-            return stale ? "~" + v : v;
-        }
-
-        // ---------- IP copy-on-click ----------
-
-        // 空值 → 显示「—」并禁用按钮；复制按钮的内容是常驻 TextBlock（见 XAML），
-        // 闪烁态只换文字，v6 的省略号裁剪才不会被破坏。tooltip 以「复制」开头，
-        // 掩码时不再回显全文（否则等于泄露）。
-        // 出口 IP 每 10 分钟才重查，变化后发现后只强调 CHANGE_MARK_MINUTES 分钟。
-        // 不用「· 已切换」：那行是横向 StackPanel，实测已是 135.8/164 px，加 4 字要 180.7 px
-        // 会被切掉 —— 改用零宽度表达（强调色 + tooltip「原 → 现」），不额外占位。
-        private const int ChangeMarkMinutes = 5;
-        private static readonly Brush IpChangedBrush = CreateIpChangedBrush();
-
-        private static Brush CreateIpChangedBrush()
-        {
-            var b = new SolidColorBrush(Color.FromRgb(0xE8, 0x6C, 0x00));   // 橙：明暗主题下都够醒目
-            b.Freeze();
-            return b;
-        }
-
-        // 立即重查公网 IP 与地区：只把「下一次查询」提前到现在，不新增任何定时器。
-        // 采样器在后台线程跑，下一拍（≤1 秒）就会带着新值发布上来，面板随即刷新。
-        /// <summary>点「立即重查」后的一小段"宽限期"：这期间采样器给空值也不清空已显示的 IP。</summary>
-        private DateTime _ipRefreshGraceUntil = DateTime.MinValue;
-
-        // 连点节流：上游是公共 what-is-my-ip 服务，3 秒内多点几次只是多打几次接口。
-        // **按钮不置灰** —— 置灰让用户"硬等"，但刷新本来就是"我想立刻看到"的动作；
-        // 用「图标转一圈」代替禁用，既给了反馈，又不会挡住手（2026-11-16 实测）。
-        private DateTime _ipRefreshCooldownUntil = DateTime.MinValue;
-
-        /// <summary>
-        /// 网络三态文本。只读快照字段，**不额外发包**。
-        /// 「在线」以实时公网延迟为主证据（IP 是 10 分钟缓存，断网后仍挂着旧值）；
-        /// 刷新后 2.5 秒、首开 3 秒、以及刷新宽限期内都显示"正在检测…"。
-        /// </summary>
-        private string ComputeReach(NetInfo info)
-        {
-            long nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
-                       / System.Diagnostics.Stopwatch.Frequency;
-            bool probing = nowMs - _openedAtMs < 3000;
-            bool justRefreshed = nowMs - _refreshRequestedAtMs < 2500;
-            bool ipStillFetching = DateTime.UtcNow < _ipRefreshGraceUntil && string.IsNullOrEmpty(info.PublicIp);
-
-            if (info.PublicRttMs >= 0) _pubRttMissStreak = 0;
-            else if (!string.IsNullOrEmpty(info.PublicIp)) _pubRttMissStreak = Math.Min(_pubRttMissStreak + 1, 9);
-            else _pubRttMissStreak = 0;
-
-            if (string.IsNullOrEmpty(info.ConnectionType)) return "● 未连接";
-            if (justRefreshed || ipStillFetching) return "● 正在检测…";
-            if (info.PublicRttMs >= 0 || _pubRttMissStreak < 3) return "● 在线";
-            if (info.GatewayRttMs >= 0) return "● 本地已连接 · 公网不可达";
-            return probing ? "● 正在检测…" : "● 本地已连接 · 网关不通";
-        }
-
-        private void RefreshIp_Click(object sender, RoutedEventArgs e)
-        {
-            var now = DateTime.UtcNow;
-            SpinRefreshIcon();
-            if (now < _ipRefreshCooldownUntil) return;      // 3 秒内重复点击：只转圈，不再请求
-            _ipRefreshCooldownUntil = now.AddSeconds(3);
-
-            _ipRefreshGraceUntil = now.AddSeconds(12);
-            _refreshRequestedAtMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000
-                                  / System.Diagnostics.Stopwatch.Frequency;   // 三态行进入"正在检测…"
-            try { NetInfoSampler.Current?.RequestImmediateRefresh("点刷新按钮"); }
-            catch { /* 采样器已停（退出中）：点一下没反应，无害 */ }
-        }
-
-        /// <summary>刷新图标转一圈（700ms）—— 作为「点了、收到了」的即时反馈。</summary>
-        private void SpinRefreshIcon()
-        {
-            if (RefreshIpIconRotate == null) return;
-            RefreshIpIconRotate.BeginAnimation(System.Windows.Media.RotateTransform.AngleProperty,
-                new System.Windows.Media.Animation.DoubleAnimation(
-                    0, 360, TimeSpan.FromMilliseconds(700))
-                {
-                    EasingFunction = new System.Windows.Media.Animation.CubicEase
-                    {
-                        EasingMode = System.Windows.Media.Animation.EasingMode.EaseInOut
-                    },
-                    FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop
-                });
-        }
-
-        private void UpdatePublicIpChangeMark(NetInfo info)
-        {
-            bool recent = info.PublicIpChangedAt != default(DateTime)
-                && (DateTime.UtcNow - info.PublicIpChangedAt).TotalMinutes < ChangeMarkMinutes
-                && !string.IsNullOrEmpty(info.PublicIpPrev)
-                && !string.IsNullOrEmpty(info.PublicIp);
-
-            if (PublicIpButton.Content is TextBlock tb)
-                tb.Foreground = recent ? IpChangedBrush : GetIpNormalBrush();
-
-            // tooltip 三部分：IP 本身 → 地区/运营商（有才给）→ 变化说明（刚变才有）。
-            // 地区来自 cip.cc，可能为空；为空就少一行，不留空行。
-            string tip = IsMasked(PublicIpButton) ? "复制" : "复制\n" + (info.PublicIp ?? "");
-            if (!string.IsNullOrEmpty(info.GeoLabel))
-                tip += "\n" + info.GeoLabel;
-            if (recent)
-                tip += "\n出口 IP 已变化：原 " + info.PublicIpPrev + " → 现 " + info.PublicIp;
-            string pubTip = string.IsNullOrEmpty(info.PublicIp) ? null : tip;
-            if (!string.Equals(PublicIpButton.ToolTip as string, pubTip, StringComparison.Ordinal))
-                PublicIpButton.ToolTip = pubTip;   // 同样：内容没变就别重设，否则提示框每秒被重开
-        }
-
-        // 与 XAML 里绑定的那个前景色保持一致（正常态）。
-        private Brush GetIpNormalBrush()
-            => (Brush)PublicIpButton.GetValue(TextElement.ForegroundProperty);
-
-        private void SetIpButton(ContentControl btn, string value, bool echoAddress = false, string note = null)
-        {
-            bool has = !string.IsNullOrEmpty(value);
-            btn.Tag = has ? value : null;
-            if (!ReferenceEquals(_copiedButton, btn) && btn.Content is TextBlock tb)
-                tb.Text = has ? IpDisplayText(btn, value) : "—";
-            btn.IsEnabled = has;
-            // **内容没变就不要重新赋值**（2026-11-16）：本方法每 1 秒被调用一次，而每次都新建
-            // 一个内容相同的字符串 → WPF 认为属性变了 → 关掉提示框再重开。用户看到的是
-            // 「公网 IPv6 那个怎么悬停都不出」（刚弹出就被下一拍关掉），
-            // 以及「前两个会留一个浮着的『复制 182.x.x.x』残影」（被中断的提示框没销毁干净）。
-            string tip = has ? (echoAddress && !IsMasked(btn) ? "复制\n" + value : "复制") : null;
-            if (tip != null && !string.IsNullOrEmpty(note)) tip += "\n" + note;
-            if (!string.Equals(btn.ToolTip as string, tip, StringComparison.Ordinal))
-                btn.ToolTip = tip;
-        }
-
-        // The eye toggle masks the two PUBLIC IP buttons only (本机 stays visible).
-        private bool IsMasked(ContentControl btn)
-            => s_publicIpMasked && (ReferenceEquals(btn, PublicIpButton) || ReferenceEquals(btn, PublicIpV6Button));
-
-        private string IpDisplayText(ContentControl btn, string value)
-            => IsMasked(btn) ? "••••••••" : value;
-
-        // Eye toggle: Checked/Unchecked (not Click) so UIA TogglePattern / keyboard toggles
-        // fire it too; the _eyeSyncing guard keeps UpdatePublicIpEye's programmatic IsChecked
-        // sync from re-entering. Icon = current state (Eye = shown, EyeOff = masked);
-        // tooltip = the offered action; IsChecked lights the chrome fill while masked.
-        private bool _eyeSyncing;
-
-        private void PublicIpEye_Toggled(object sender, RoutedEventArgs e)
-        {
-            if (_eyeSyncing) return;
-            s_publicIpMasked = PublicIpEyeButton.IsChecked == true;
-            SetIpButton(PublicIpButton, PublicIpButton.Tag as string);
-            SetIpButton(PublicIpV6Button, PublicIpV6Button.Tag as string, echoAddress: true);
-            UpdatePublicIpEye();
-        }
-
-        private void UpdatePublicIpEye()
-        {
-            _eyeSyncing = true;
-            PublicIpEyeButton.IsChecked = s_publicIpMasked;
-            _eyeSyncing = false;
-            PublicIpEyeIcon.Icon = s_publicIpMasked
-                ? FluentSystemIcons.EyeOff_16_Regular
-                : FluentSystemIcons.Eye_16_Regular;
-            PublicIpEyeButton.ToolTip = s_publicIpMasked ? "显示公网 IP" : "隐藏公网 IP";
-        }
-
-        private void IpButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is not ContentControl btn) return;
-            string value = btn.Tag as string;
-            if (string.IsNullOrEmpty(value)) return;
-            // Flash FIRST — the copy below runs off the UI thread (see CopyToClipboard), so
-            // its worst case (a busy clipboard ≈ 1s of internal retries) never freezes the panel.
-            FlashCopied(btn);
-            CopyToClipboard(value);
-        }
-
-        // net48's Clipboard.SetText retries a busy clipboard 10× with 100ms sleeps ON THE
-        // CALLING THREAD (OleSetClipboard → CLIPBRD_E_CANTSET) — a clipboard manager / RDP /
-        // IME holding the clipboard open froze the panel for a full second per click. So the
-        // write runs on a throwaway STA worker: OLE clipboard requires STA, and the
-        // OleFlushClipboard inside SetText serializes the data eagerly, so it survives the
-        // worker's exit. The flash above is optimistic — a failed copy just means it lied
-        // for 1.2s.
-        private static readonly object s_clipboardLock = new object();   // serialize rapid clicks
-
-        private static void CopyToClipboard(string text)
-        {
-            var t = new Thread(() =>
-            {
-                lock (s_clipboardLock)
-                {
-                    try { Clipboard.SetText(text); }
-                    catch { /* nothing useful to do — the optimistic flash has already faded */ }
-                }
-            }) { IsBackground = true, Name = "ClipboardCopy" };
-            t.SetApartmentState(ApartmentState.STA);
-            t.Start();
-        }
-
-        private void FlashCopied(ContentControl btn)
-        {
-            RestoreCopied();   // only one button flashes at a time
-            if (btn.Content is TextBlock tb) tb.Text = "已复制";
-            _copiedButton = btn;
-            _copiedTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
-            _copiedTimer.Tick += (_, _) => RestoreCopied();
-            _copiedTimer.Start();
-        }
-
-        private void RestoreCopied()
-        {
-            if (_copiedTimer != null) { _copiedTimer.Stop(); _copiedTimer = null; }
-            if (_copiedButton != null)
-            {
-                if (_copiedButton.Content is TextBlock tb)
-                {
-                    // Restore through the same mask-aware path — a public-IP button copied
-                    // while masked must fade back to dots, not the real address.
-                    string value = _copiedButton.Tag as string;
-                    tb.Text = value != null ? IpDisplayText(_copiedButton, value) : "—";
-                }
-                _copiedButton = null;
-            }
         }
 
         private string FormatTip(int i)
@@ -729,7 +386,7 @@ namespace task_monitor
         /// 不重复列），超出的补一个「…（共 N 个月）」。
         ///
         /// **为什么不用一个 TextBlock 拼字符串**：WPF 默认允许在数字与汉字之间断行，实测
-        /// `10月 161.00 GB` 会被拆成两行「10」+「月 161.00 GB」（2026-11-12 截图发现）。
+        /// `10月 161.00 GB` 会被拆成两行「10」+「月 161.00 GB」（2026-11-12 发现）。
         /// 这里改成每个月份一个**不可断行**的小 TextBlock 塞进 WrapPanel：换行只可能发生在
         /// 两个月份之间，任何「10月 161.00 GB」都不会被劈开。
         /// </summary>
@@ -815,6 +472,5 @@ namespace task_monitor
                             string.Equals(period.Substring(0, 4), current.Substring(0, 4), StringComparison.Ordinal);
             return sameYear ? month : period.Substring(0, 4) + "年" + month;   // 2025年12月
         }
-
     }
 }

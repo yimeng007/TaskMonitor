@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Windows;
@@ -132,7 +137,9 @@ namespace task_monitor
 
             int n = values.Count;
             double slotWidth = w / n;
-            double barWidth = Math.Min(slotWidth - BarPadding * 2, MaxBarWidth);
+            // 窄槽（高核心数）时按比例缩 padding，避免 barWidth 为负使 Rect 抛 ArgumentException。
+            double pad = Math.Min(BarPadding, slotWidth / 4.0);
+            double barWidth = Math.Max(0, Math.Min(slotWidth - pad * 2, MaxBarWidth));
 
             for (int i = 0; i < n; i++)
             {
@@ -161,7 +168,9 @@ namespace task_monitor
 
             int n = values.Count;
             double slotWidth = w / n;
-            double barWidth = Math.Min(slotWidth - BarPadding * 2, MaxBarWidth);
+            // 窄槽（高核心数）时按比例缩 padding，避免 barWidth 为负使 Rect 抛 ArgumentException。
+            double pad = Math.Min(BarPadding, slotWidth / 4.0);
+            double barWidth = Math.Max(0, Math.Min(slotWidth - pad * 2, MaxBarWidth));
             double rx = Math.Min(CornerRadius, barWidth / 2.0);
             double ry = Math.Min(CornerRadius, h / 2.0);
 
@@ -184,7 +193,11 @@ namespace task_monitor
                 var trackRect = new Rect(barLeft, 0, barWidth, h);
                 dc.DrawRoundedRectangle(trackBrush, null, trackRect, rx, ry);
 
-                double barHeight = values[i] / 100.0 * h;
+                // 每核百分比按 0–100 钳制（NaN/越界值不让 Rect 为负抛异常）；正常数据已由采样器钳制。
+                double v = values[i];
+                if (double.IsNaN(v) || v <= 0) v = 0;
+                else if (v > 100) v = 100;
+                double barHeight = v / 100.0 * h;
                 double barTop = h - barHeight;
                 var barRect = new Rect(barLeft, barTop, barWidth, barHeight);
                 dc.DrawRoundedRectangle(barBrush, null, barRect, rx, ry);

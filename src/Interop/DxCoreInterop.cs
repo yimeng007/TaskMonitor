@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 
@@ -8,10 +13,16 @@ namespace task_monitor
     /// uses for EVERY GPU metric (reversed from Taskmgr.exe, 24H2 build; no PDH, no
     /// D3DKMT, no vendor SDK). Vtables below are complete and in declaration order —
     /// a COM-interop interface must declare every slot or later calls land on the wrong
-    /// method. Enum values / struct layouts verified against the Windows SDK
-    /// (um/dxcore_interface.h). C++ <c>bool</c> returns are 1 byte — always
+    /// method. Enum values / struct layouts verified against Microsoft Learn
+    /// (dxcore_interface.h): DXCoreAdapterProperty 0..17、DXCoreAdapterState 0..10、
+    /// DXCoreSegmentGroup Local=0/NonLocal=1、DXCoreAdapterEngineIndex{physIdx,engineIdx}、
+    /// DXCoreEngineNamePropertyInput{AdapterEngineIndex, engineNameLength, engineName}、
+    /// DXCoreAdapterMemoryBudget{4×uint64}、DXCoreMemoryUsage{committed,resident}、
+    /// DXCoreHardwareID{vendorID,deviceID,subSysID,revision}（GetPropertySize 实测 20 字节，
+    /// 读取时按实际 Size 分配而不是假定 16）。C++ <c>bool</c> returns are 1 byte — always
     /// <c>[return: MarshalAs(UnmanagedType.I1)]</c> (the default 4-byte BOOL marshaling
-    /// would read garbage).
+    /// would read garbage). DriverDescription 官方定义为 UTF-8 字符串（非系统 ANSI 代码页），
+    /// GpuSampler 用 Encoding.UTF8 解码。
     ///
     /// Win10 reality check (measured on 22H2/19045): dxcore.dll exists since 1903, but
     /// <see cref="IDXCoreAdapter1"/> is NOT implemented there (QI → E_NOINTERFACE, despite
@@ -46,8 +57,8 @@ namespace task_monitor
     internal enum DXCoreAdapterState : uint
     {
         IsDriverUpdateInProgress = 0,
-        AdapterMemoryBudget = 1,                 // in: {nodeIndex, segmentGroup} (segmentGroup takes DXCoreMemoryType's values) → DXCoreAdapterMemoryBudget {budget, currentUsage, availableForReservation, currentReservation}
-        AdapterMemoryUsageBytes = 2,                 // in: {physIdx, DXCoreMemoryType} → DXCoreMemoryUsage {committed, resident}
+        AdapterMemoryBudget = 1,                 // in: DXCoreAdapterMemoryBudgetNodeSegmentGroup {nodeIndex, segmentGroup} → DXCoreAdapterMemoryBudget {budget, currentUsage, availableForReservation, currentReservation}
+        AdapterMemoryUsageBytes = 2,                 // in: {physIdx, DXCoreSegmentGroup} → DXCoreMemoryUsage {committed, resident}
         AdapterMemoryUsageByProcessBytes = 3,
         AdapterEngineRunningTimeMicroseconds = 4,    // in: {physIdx, engineIdx, processId=0} → uint64 μs
         AdapterEngineRunningTimeByProcessMicroseconds = 5,
@@ -58,10 +69,12 @@ namespace task_monitor
         AdapterMemoryFrequencyHertz = 10,
     }
 
-    internal enum DXCoreMemoryType : uint
+    /// <summary>DXCore 适配器内存段分组（dxcore_interface.h；值 0=Local 本地段 / 1=NonLocal 非本地段）。
+    /// 用于 AdapterMemoryUsageBytes 的输入与 AdapterMemoryBudgetNodeSegmentGroup.segmentGroup。</summary>
+    internal enum DXCoreSegmentGroup : uint
     {
-        Dedicated = 0,   // "Local" segment group — 专用 GPU 内存
-        Shared = 1,      // "NonLocal" — 共享 GPU 内存
+        Local = 0,      // 本地段（专用 GPU 内存 / Dedicated）
+        NonLocal = 1,   // 非本地段（共享系统内存 / Shared）
     }
 
     internal enum DXCoreNotificationType : uint
@@ -227,12 +240,17 @@ namespace task_monitor
         [DllImport("kernel32.dll", ExactSpelling = true)]
         public static extern bool QueryPerformanceFrequency(out long lpFrequency);
 
+        private static bool _comInitialized;
+
         /// <summary>The taskbar STA thread does pure P/Invoke COM elsewhere (DirectN), so it
         /// may never have entered a COM apartment when the first RCW is created here. Join one
-        /// explicitly — S_OK / S_FALSE / RPC_E_CHANGED_MODE (0x80010106) are all fine; never
-        /// CoUninitialize (the thread lives for the process lifetime and shares COM with WPF).</summary>
+        /// once per process lifetime — S_OK / S_FALSE / RPC_E_CHANGED_MODE (0x80010106) all
+        /// mean the thread is in a usable apartment; never CoUninitialize (the thread lives
+        /// for the process lifetime and shares COM with WPF). 重复调用会递增引用计数，故只调用一次。</summary>
         public static void EnsureComApartment()
         {
+            if (_comInitialized) return;
+            _comInitialized = true;
             CoInitializeEx(IntPtr.Zero, CoInitApartmentThreaded);
         }
 

@@ -61,11 +61,11 @@ namespace task_monitor
         private const int ItemStatusOffset = 0x8;
         private const int ItemValueOffset = 0x10;
 
-        private IntPtr _query;      // B14：改为可清空，Release 时关掉
+        private IntPtr _query;      // Release 时关掉并置零
         private readonly IntPtr _counter;
         private readonly bool _available;
 
-        /// <summary>B14：关掉 PDH 查询并释放非托管缓冲（原来只开不关）。</summary>
+        /// <summary>关掉 PDH 查询并释放非托管缓冲（原来只开不关）。</summary>
         public void Release()
         {
             try { if (_query != IntPtr.Zero) SystemInfo.PdhCloseQuery(_query); } catch { /* 退出清理，单步失败无副作用 */ }
@@ -73,6 +73,7 @@ namespace task_monitor
             try { if (_buf != IntPtr.Zero) Marshal.FreeHGlobal(_buf); } catch { /* 退出清理，单步失败无副作用 */ }
             _buf = IntPtr.Zero;
             _bufSize = 0;
+            EngineMap = null;
         }
 
         // Grow-only buffer for the counter-array read (processes × engines instances).
@@ -145,7 +146,8 @@ namespace task_monitor
                 {
                     long item = _buf.ToInt64() + (long)i * ItemStride;
                     uint cstatus = (uint)Marshal.ReadInt32((IntPtr)(item + ItemStatusOffset));
-                    if (cstatus != 0 && cstatus != SystemInfo.PDH_CSTATUS_NEW_DATA)
+                    // PDH_CSTATUS_VALID_DATA(0) 与 PDH_CSTATUS_NEW_DATA(1) 都有效（见 SystemInfo.PdhStatusIsValid）
+                    if (!SystemInfo.PdhStatusIsValid(cstatus))
                         continue; // warm-up tick / invalidated instance — skip
                     double pct = BitConverter.Int64BitsToDouble(
                         Marshal.ReadInt64((IntPtr)(item + ItemValueOffset)));
@@ -365,6 +367,12 @@ namespace task_monitor
                 case "graphics": return "Graphics";
                 case "security": return "Security";
                 case "vr": return "VR";
+                case "ofa": return "OFA";
+                case "jpeg_decode":
+                case "jpegdecode": return "JPEG Decode";
+                case "jpeg_encode":
+                case "jpegencode": return "JPEG Encode";
+                case "gdi render": return "GDI Render";
                 default: return raw;
             }
         }

@@ -67,6 +67,10 @@ namespace task_monitor
             if (AggregateSwitch.IsOn != _aggregate) AggregateSwitch.IsOn = _aggregate;
             _aggregateReady = true;
 
+            // 首帧防闪：构造里立即落基值（首帧渲染前），Loaded 再补一次防模板重应用。
+            SnapAggregateSwitchVisualState();
+            AggregateSwitch.Loaded += (s, e) => SnapAggregateSwitchVisualState();
+
             ApplyTheme(dark);
 
             _tip.Attach(DiskHistoryChart, DiskHistoryChart.HitTest, HistoryTip, HistoryTipText, i =>
@@ -106,7 +110,7 @@ namespace task_monitor
             ChartPercentText.Text = $"{s.DiskPercent:F0}%";   // 图表内百分比（2026-11-24）
 
             // 外接设备提示行已整体删除 ——
-            // 「隐藏外接盘」方案 2026-11-24 就回滚了（外接盘照旧显示在「外部存储」块里），
+            // 「隐藏外接盘」的做法 2026-11-24 就回滚了（外接盘照旧显示在「外部存储」块里），
             // 这一行本来就该永远不出现。核验确认 _tip 挂在 DiskHistoryChart 上、与它无关，
             // 所以 XAML 里的 TextBlock 与这行赋值一起删干净。
             _lastSnapshot = s;
@@ -202,10 +206,49 @@ namespace task_monitor
             if (!_aggregateReady) return;      // 初始化阶段的赋值不算用户操作
             _aggregate = AggregateSwitch.IsOn;
             s_aggregateSession = _aggregate;   // 记住，直到进程退出
+            // 防闪 snap 写的是本地值（优先级高于模板基值、低于动画），必须随每次切换同步到
+            // 目标态的终值；否则 On→Off 时旧本地值（On 旋钮/蓝色底）会盖住 Off 基线视觉。
+            // 文字内容由 Template 的 ContentStates（Duration=0 动画）自己管，不在这里设本地值
+            // —— 本地值会让 On/Off 两个 ContentPresenter 同时可见（文字重叠，2026-12-15 修）。
+            SnapAggregateSwitchVisualState();
 
             // 立刻重画（2026-11-24）：原来只改标志位，曲线要等下一秒的 Refresh 才换 ——
             // 观感是"开关慢半拍"。跟切标签一样，用最近一帧快照直接重画。
             if (_hasSnapshot) ApplyHistory(_lastSnapshot);
+        }
+
+        // 首帧防闪（精修，2026-12-15 修文字重叠）：
+        // iNKORE ToggleSwitch 的 On/Off 态里旋钮/底色的 Opacity 用 DiscreteDoubleKeyFrame 延时
+        // ControlFasterAnimationDuration 才跳变，首帧保持模板默认 Off 视觉 → 闪"关"。
+        // 这里强制 ApplyTemplate 后清除这些属性的动画时钟、把基值直接设为当前态终值，首帧即正确；
+        // 每次用户切换时（Toggled）再次调用，把本地值同步到新状态终值（否则旧本地值会残留）。
+        // ⚠ OnContentPresenter / OffContentPresenter 不能设本地 Opacity：
+        //   模板 ContentStates 只把当前态 presenter 动画到 1、另一态靠离开旧状态时回落到模板基值 0；
+        //   一旦给它们写本地 1，切到另一态时两个 presenter 同时为 1，两段文字（汇总/单盘）重叠。
+        private void SnapAggregateSwitchVisualState()
+        {
+            var sw = AggregateSwitch;
+            sw.ApplyTemplate();
+            if (sw.Template == null) return;
+            bool on = sw.IsOn;
+            SnapPartOpacity(sw, "SwitchKnobBounds", on ? 1 : 0);
+            SnapPartOpacity(sw, "OuterBorder", on ? 0 : 1);
+            SnapPartOpacity(sw, "SwitchKnobOn", on ? 1 : 0);
+            SnapPartOpacity(sw, "SwitchKnobOff", on ? 0 : 1);
+            if (sw.Template.FindName("KnobTranslateTransform", sw) is TranslateTransform tt)
+            {
+                tt.BeginAnimation(TranslateTransform.XProperty, null);
+                tt.X = on ? 20 : 0;
+            }
+        }
+
+        private static void SnapPartOpacity(Control sw, string part, double value)
+        {
+            if (sw.Template.FindName(part, sw) is UIElement e)
+            {
+                e.BeginAnimation(UIElement.OpacityProperty, null);
+                e.Opacity = value;
+            }
         }
 
         /// <summary>按当前「汇总/单盘」与选中标签，重画右上数字与曲线（切标签时立即调用）。</summary>

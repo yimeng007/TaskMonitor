@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -339,6 +344,13 @@ namespace task_monitor
                     {
                         _lastActive.Remove(pid);
                         _lastRates.Remove(pid);
+                        // 进程已不在本轮进程快照 → 从 SRUM 累加器一并清掉，防止 _cur 只增不删
+                        // 随 PID 复用无界增长；_prev 同清，避免旧基线造成尖峰。
+                        if (pidToName != null && !pidToName.ContainsKey(pid))
+                        {
+                            lock (_lock) { _cur.Remove(pid); }
+                            _prev?.Remove(pid);
+                        }
                     }
 
                     // 显示所有进程 (not just the traffic-active): every walked PID gets a row —

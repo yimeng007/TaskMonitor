@@ -82,6 +82,9 @@ namespace task_monitor
             // renders the flat zero history, same as an idle GPU).
             NoGpuPlaceholder.Visibility = s.GpuAvailable ? Visibility.Collapsed : Visibility.Visible;
             GpuTabs.Visibility = s.GpuAvailable ? Visibility.Visible : Visibility.Collapsed;
+            // 无硬件 GPU（仅 Microsoft Basic Render 等软件适配器）时，PDH 仍可能有软件渲染
+            // 进程实例；与「未检测到 GPU」占位保持一致，高占用进程块一并隐藏。
+            ProcessSection.Visibility = s.GpuAvailable ? Visibility.Visible : Visibility.Collapsed;
 
             // Per-adapter tabs: the GpuInfo objects are long-lived and update themselves via
             // INotifyPropertyChanged, so ItemsSource is only (re)set when the adapter SET
@@ -119,13 +122,6 @@ namespace task_monitor
             TipChrome.ApplyBackground(HistoryTipBorder, dark);
 
             ApplyChartTheme();
-
-            // 深色主题下横条百分比恒为白（2026-11-24）：把主题状态告诉每个适配器
-            if (GpuTabs.ItemsSource is System.Collections.IEnumerable items2)
-            {
-                foreach (var it in items2)
-                    if (it is GpuInfo gi) gi.SetDark(dark);
-            }
         }
 
         private void ApplyChartTheme()

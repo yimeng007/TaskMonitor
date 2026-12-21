@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System.Windows;
 
 namespace task_monitor
@@ -14,8 +19,8 @@ namespace task_monitor
         public UpdateAvailableDialog(string current, string latestTag)
         {
             InitializeComponent();
-            MessageText.Text = $"上游有新版 {latestTag}（当前版本 v{current}）。\n"
-                + "⚠ 那是官方原版，装上去会覆盖本修改版的所有改动。";
+            MessageText.Text = $"发现本分支新版 {latestTag}（当前版本 v{current}）。\n"
+                + "「立即更新」将打开本分支的 Releases 页面，供你下载安装。";
         }
 
         private void Update_Click(object sender, RoutedEventArgs e)

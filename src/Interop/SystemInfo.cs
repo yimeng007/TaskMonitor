@@ -10,64 +10,15 @@ using System.Threading;
 namespace task_monitor
 {
     /// <summary>
-    /// P/Invoke for the system-metric APIs the Sampling layer calls: CPU times
-    /// (GetSystemTimes, NtQuerySystemInformation), memory status (GlobalMemoryStatusEx),
-    /// processor info (GetSystemInfo), and the registry reads behind the CPU name/base
-    /// frequency. This is the native boundary for samplers — window/shell interop lives
-    /// in WindowInterop.cs.
+    /// P/Invoke for the system-metric APIs the Sampling layer calls: process enumeration
+    /// (NtQuerySystemInformation), process path/handle helpers, PDH, and OS version.
+    /// CPU-specific interop lives in SystemInfo.Cpu.cs; memory-specific interop
+    /// (MEMORYSTATUSEX / PERFORMANCE_INFORMATION / installed-memory / memory-list class)
+    /// lives in SystemInfo.Memory.cs (same partial class). This is the native boundary for
+    /// samplers — window/shell interop lives in WindowInterop.cs.
     /// </summary>
-    internal static class SystemInfo
+    internal static partial class SystemInfo
     {
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct FILETIME
-        {
-            public uint dwLowDateTime;
-            public uint dwHighDateTime;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct MEMORYSTATUSEX
-        {
-            public uint dwLength;
-            public uint dwMemoryLoad;
-            public ulong ullTotalPhys;
-            public ulong ullAvailPhys;
-            public ulong ullTotalPageFile;
-            public ulong ullAvailPageFile;
-            public ulong ullTotalVirtual;
-            public ulong ullAvailVirtual;
-            public ulong ullAvailExtendedVirtual;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct SYSTEM_INFO
-        {
-            public ushort wProcessorArchitecture;
-            public ushort wReserved;
-            public uint dwPageSize;
-            public IntPtr lpMinimumApplicationAddress;
-            public IntPtr lpMaximumApplicationAddress;
-            public IntPtr dwActiveProcessorMask;
-            public uint dwNumberOfProcessors;
-            public uint dwProcessorType;
-            public uint dwAllocationGranularity;
-            public ushort wProcessorLevel;
-            public ushort wProcessorRevision;
-        }
-
-        // NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8) layout.
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
-        {
-            public long IdleTime;
-            public long KernelTime;
-            public long UserTime;
-            public long DpcTime;
-            public long InterruptTime;
-            public int InterruptCount;
-            public int Reserved;
-        }
-
         // NtQuerySystemInformation(SystemProcessInformation = 5): one of these per process, chained
         // by NextEntryOffset. x64 layout — declared through the IO counters. The per-thread
         // array (0x50-byte SYSTEM_THREAD_INFORMATION records) follows at +0x100, and on 24H2+
@@ -127,31 +78,6 @@ namespace task_monitor
             public IntPtr Buffer;          // wide string, NOT null-terminated guaranteed
         }
 
-        // CallNtPowerInformation(ProcessorInformation) returns one of these per logical
-        // processor. We read MaxMhz only — the nominal/base clock the turbo-aware live
-        // speed is multiplied against (gotcha §10); the struct's CurrentMhz is NOT used.
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct PROCESSOR_POWER_INFORMATION
-        {
-            public uint Number;
-            public uint MaxMhz;
-            public uint CurrentMhz;
-            public uint MhzLimit;
-            public uint MaxIdleState;
-            public uint CurrentIdleState;
-        }
-
-        [DllImport("kernel32.dll", SetLastError = false)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
-
-        [DllImport("kernel32.dll")]
-        internal static extern void GetSystemInfo(ref SYSTEM_INFO lpSystemInfo);
-
-        [DllImport("kernel32.dll", SetLastError = false)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
-
         // 卷剩余空间（2026-11-24）：磁盘详情显示「C: 剩 82/256 GB」用
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern bool GetDiskFreeSpaceExW(string directoryName,
@@ -207,10 +133,7 @@ namespace task_monitor
         }
         private static long _lastTrimTick;
 
-        internal const uint SYSTEM_PROCESSOR_PERFORMANCE_INFO_CLASS = 8;
         internal const uint SYSTEM_PROCESS_INFORMATION_CLASS = 5; // SystemProcessInformation (Task Manager's process list)
-        internal const uint SYSTEM_PERFORMANCE_INFO_CLASS = 2;    // SystemPerformanceInformation — paged/non-paged pool + compressed (page counts; same source as Task Manager's memory panel)
-        internal const uint SYSTEM_MEMORY_LIST_INFO_CLASS = 80;    // SystemMemoryListInformation — standby aggregate → Task Manager's "Cached"
         internal const int STATUS_SUCCESS = 0;
         internal const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
 
@@ -275,19 +198,6 @@ namespace task_monitor
             }
         }
 
-        // ---------- powrprof (base/nominal CPU frequency) ----------
-        // MaxMhz is the processor's nominal frequency (the base, NOT turbo).
-        // POWER_INFORMATION_LEVEL.ProcessorInformation = 11.
-        internal const int POWER_INFORMATION_PROCESSOR = 11;
-
-        [DllImport("powrprof.dll", SetLastError = false)]
-        internal static extern int CallNtPowerInformation(
-            int informationLevel,
-            IntPtr inputBuffer,
-            int inputBufferSize,
-            IntPtr outputBuffer,
-            int outputBufferSize);
-
         // ---------- pdh (live, turbo-aware CPU frequency) ----------
         // % Processor Performance tracks turbo/throttle as a percentage of nominal,
         // so the live clock = base MHz * (ProcessorPerformance% / 100). That is how
@@ -326,25 +236,16 @@ namespace task_monitor
         internal static extern uint PdhGetFormattedCounterArrayW(IntPtr hCounter, uint dwFormat, ref uint lpdwBufferSize, out uint lpdwItemCount, IntPtr ItemBuffer);
 
         internal const uint PDH_MORE_DATA = 0x800007D2;
-        internal const uint PDH_CSTATUS_NEW_DATA = 0x00000001; // 0 (VALID_DATA) and 1 are both usable values
+        internal const uint PDH_CSTATUS_VALID_DATA = 0x00000000;
+        internal const uint PDH_CSTATUS_NEW_DATA = 0x00000001;
+
+        // Microsoft Learn《Checking Counter Data Status Codes》：VALID_DATA（数据成功但未变）
+        // 与 NEW_DATA（数据成功且已更新）都表示计数器数据有效；其余状态一律不可用。
+        internal static bool PdhStatusIsValid(uint cstatus)
+            => cstatus == PDH_CSTATUS_VALID_DATA || cstatus == PDH_CSTATUS_NEW_DATA;
 
         [DllImport("pdh.dll", SetLastError = false)]
         internal static extern uint PdhCloseQuery(IntPtr hQuery);
-
-        // ---------- advapi32 (registry — CPU name + base MHz) ----------
-        internal static readonly IntPtr HKEY_LOCAL_MACHINE = new IntPtr(unchecked((int)0x80000002));
-        internal const int KEY_READ = 0x20019;
-        internal const int REG_SZ = 1;
-
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        internal static extern int RegOpenKeyEx(IntPtr hKey, string subKey, uint ulOptions, int samDesired, out IntPtr phkResult);
-
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        internal static extern int RegQueryValueExW(IntPtr hKey, string lpValueName, IntPtr lpReserved, out int lpType,
-            byte[] lpData, ref int lpcbData);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        internal static extern int RegCloseKey(IntPtr hKey);
 
         // ---------- ntdll (true OS version) ----------
         // The un-manifested-API-safe way to read the real OS version (GetVersionEx lies

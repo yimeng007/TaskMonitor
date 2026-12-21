@@ -118,7 +118,7 @@ namespace task_monitor
         }
 
         /// <summary>
-        /// Called at the very top of the overlay's WndProc. The 21:43 record showed a fault
+        /// Called at the very top of the overlay's WndProc. A crash record showed a fault
         /// inside the DISPATCH path with no managed frame left to walk, so "what was this thread
         /// doing" cannot come from a stack — it has to be kept as it goes. After the thread's
         /// first slot creation this is only an index bump and array writes: no allocation, no
@@ -134,7 +134,7 @@ namespace task_monitor
 
         /// <summary>
         /// The step a long-running path is currently in (the 1s tick's sampler steps, its phases,
-        /// the Start() steps). The 21:46 record proved the fault happens in JIT'ed code while
+        /// the Start() steps). A later crash record proved the fault happens in JIT'ed code while
         /// WM_TIMER is dispatched — and a JIT frame cannot be walked OR symbolized, so the only
         /// way to name the crashing step is to record it before it runs. Literal strings only:
         /// the assignment allocates nothing.
@@ -392,7 +392,7 @@ namespace task_monitor
         /// <summary>What kind of memory an address lives in: MEM_IMAGE + a module name (system
         /// DLL, our exe), MEM_MAPPED, or MEM_PRIVATE — the last one is where JIT-compiled code
         /// and marshalling thunks live, and the two cases point at completely different bugs.
-        /// <see cref="Describe"/> alone answered "no module" for the 21:43 fault address, which
+        /// <see cref="Describe"/> alone answered "no module" for that fault address, which
         /// is exactly the ambiguity this resolves.</summary>
         private static string DescribeRegion(IntPtr address)
         {

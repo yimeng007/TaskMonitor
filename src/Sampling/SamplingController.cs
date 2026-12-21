@@ -23,7 +23,6 @@ namespace task_monitor
         // 所以这个下限只是防御手工改 yaml 时的兜底值，不改变界面可选项。
         // 取 500ms 的理由改为实话：挡住「手改 yaml 填 100ms」这种会明显拖慢 PDH 的值；
         // 真正的 PDH 精度保障靠「界面档位最低 0.5 秒」+ 各 PDH 采样器自己的容错。
-        // 如果将来要支持 250ms 档，必须同时把 PDH 类计数器改成「内部按 1 秒采样」。
         private const int MinSampleIntervalMs = 500;
         private const int MaxSampleIntervalMs = 10000;
         private const int InitialRebuildDelayMs = 1000;

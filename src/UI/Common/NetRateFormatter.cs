@@ -50,9 +50,9 @@ namespace task_monitor
                 {
                     // 四位数以上不带小数：`1536.00 GB` 比 `1536 GB` 宽 3 个字符，弹窗那行只有
                     // ~300 px，带小数会折行（实测 1.5 TB 就折了）。对账只关心整数 GB。
-                    return g >= 1000 ? $"{g:F0} GB" : $"{g:F2} GB";
+                    return g >= 999.995 ? $"{g:F0} GB" : $"{g:F2} GB";
                 }
-                if (b >= TB) return $"{b / TB:F2} TB";
+                if (b >= TB - GB * 0.005) return $"{b / TB:F2} TB";
                 return $"{g:F2} GB";
             }
             // 阈值判断与舍入精度不一致，会让「差 1 字节到下一档」

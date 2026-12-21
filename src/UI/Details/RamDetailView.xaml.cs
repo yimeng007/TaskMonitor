@@ -114,15 +114,15 @@ namespace task_monitor
             else SpecRow.Visibility = Visibility.Collapsed;
 
             // 内存组成条（使用中 | 已修改 | 备用 | 可用），四段之和 = 物理总数。
-            // 口径：总数 = 可用 + 备用 + 已修改 + 正在使用；「可用列」= 可用 + 备用。
-            // 故第 ④ 段只能是 free = AvailableBytes − 备用 − 已修改
-            // （2026-12-09：原写法少减 modified，四段之和多算约 0.5GB）。
+            // ullAvailPhys = standby + free + zero（不含 modified，见 MEMORYSTATUSEX 文档）；
+            // InUseBytes = Total − Available（含 modified），故 ① 减 modified 得真 InUse，
+            // ④ free = Available − 备用（CachedBytes）。再减 modified 会双重扣减、四段和少一个 modified。
             CompositionBar.Values = new long[]
             {
                 Math.Max(0, m.InUseBytes - m.ModifiedBytes),
                 m.ModifiedBytes,
                 m.CachedBytes,
-                Math.Max(0, m.AvailableBytes - m.CachedBytes - m.ModifiedBytes),
+                Math.Max(0, m.AvailableBytes - m.CachedBytes),
             };
 
             if (CompositionTip.IsOpen && _compositionTipIndex >= 0)

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -33,8 +38,9 @@ namespace task_monitor
     ///   惯性：松手速度 > 阈值时自跑 CompositionTarget.Rendering 衰减循环，继续按
     ///   v·dt 喂增量（v 指数衰减 ≈0.3~0.6s 滑停），撞边界/低速/重新按下即收。
     /// 已知取舍（与原生 PanningMode 同款）：拖拽起点落在 ComboBox 上时下拉会先弹开、
-    /// 落在 TextBox 上会先落焦点 —— 拖拽启动即中止，控件不卡死；physics 渲染期间
-    /// 内容 IsHitTestVisible=false（库固有），滚动视觉停稳后 ~0.1s 内的 tap 会被吞。
+    /// 落在 TextBox 上会先落焦点 —— 拖拽启动即中止，控件不卡死；平滑滚动渲染期间
+    /// FluentWpfCore 1.0.6 在内容上吞掉 PreviewMouseDown/Up（1.0.5 是临时置内容
+    /// IsHitTestVisible=false，每次手势起停都切一遍），滚动视觉停稳后 ~0.1s 内的 tap 会被吞。
     /// </summary>
     public class TouchDragScrollViewer : FluentWpfCore.Controls.SmoothScrollViewer
     {
@@ -75,6 +81,39 @@ namespace task_monitor
             // 把可滚范围实时推给物理（目标钳进边界用，见 SnappyScrollPhysics.Update 注释）；
             // ScrollChanged 在 offset 与 extent 变化时都会触发，覆盖布局引起的 ScrollableHeight 变化
             if (Physics is SnappyScrollPhysics p) p.MaxOffset = ScrollableHeight;
+        }
+
+        /// <summary>
+        /// 滚轮到边界时的起停修正（2026-12-15 晚）：已在顶/底且物理已停稳时，朝外继续拨的滚轮事件
+        /// 直接吞掉 —— FluentWpfCore 1.0.6 对每个这样的轮事件仍会走
+        /// HandleScroll→StartRendering→下一帧撞边界 stable→StopRendering 一整轮（实测边界上掉到
+        /// ~15ms 节奏且偶发 27~31ms，连续拨轮=反复起停），且从尽头反向滑回中间要从这团起停里起步。
+        /// 吞掉后画面与原来一致（本来就不动），反向时从干净的停稳态起滚。Shift 切横向滚轮时交给基类。
+        /// </summary>
+        protected override void OnMouseWheel(MouseWheelEventArgs e)
+        {
+            if (IsEnableSmoothScrolling && CanScrollVertical && IsVerticalBoundaryOutwardWheel(e.Delta))
+            {
+                e.Handled = true;
+                return;
+            }
+            base.OnMouseWheel(e);
+        }
+
+        private bool IsVerticalBoundaryOutwardWheel(int delta)
+        {
+            if (delta == 0) return false;
+            bool horizontal = PreferredScrollOrientation == Orientation.Horizontal;
+            if (AllowTogglePreferredScrollOrientationByShiftKey
+                && (Keyboard.IsKeyDown(Key.LeftShift) || Keyboard.IsKeyDown(Key.RightShift)))
+            {
+                horizontal = !horizontal;
+            }
+            if (horizontal) return false;
+            if (!Physics.IsStable) return false;   // 平滑动画未停稳时仍交给基类累计
+            // Delta > 0 = 向上滚（offset 减小）：在顶端算朝外；< 0 在底端算朝外
+            if (delta > 0) return VerticalOffset <= 0.5;
+            return VerticalOffset >= ScrollableHeight - 0.5;
         }
 
         protected override void OnTouchDown(TouchEventArgs e)

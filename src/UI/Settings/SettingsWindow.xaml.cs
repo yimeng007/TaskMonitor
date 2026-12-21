@@ -39,51 +39,20 @@ namespace task_monitor
     /// push into all of them, visible page or not) works exactly as the old single
     /// scroll page did, and each page keeps its own scroll position across switches.
     /// Opened from the taskbar overlay's right-click menu (App keeps at most one
-    /// instance). Every card is live: initial values + change callbacks arrive via the
-    /// ctor (App owns settings.yaml, the scheduled task, the app theme and the taskbar
-    /// overlay).
+    /// instance). Every card is live: initial values come from the ISettingsHost snapshot
+    /// and changes go back through the same host (App owns settings.yaml, the scheduled
+    /// task, the app theme and the taskbar overlay; the taskbar right-click menu calls
+    /// the same App handlers).
     /// </summary>
     public partial class SettingsWindow : Window
     {
-        private readonly Action<bool, int> _placementChanged;
-        private readonly Action<IReadOnlyList<TaskbarDisplaySelection>> _displaySelectionChanged;
-        private readonly Action<bool> _autoStartChanged;
-        private readonly Action<int> _themeChanged;           // 0=跟随系统 1=浅色 2=深色
-        private readonly Action<bool> _compactChanged;        // 紧凑模式 (the item pitch)
-        private readonly Action<bool> _showSeparatorsChanged; // 显示分割线 (taskbar + floating)
-        private readonly Action<bool> _showNetMonthUsageChanged; // 弹窗显示本月流量
-        private readonly Action<bool> _showNetTodayUsageChanged; // 弹窗显示今日流量
-        private readonly Action<bool> _netUsageFixedGbChanged;   // 累计流量固定按 GB 显示
-        private readonly Action<int> _netHistoryKeepChanged;      // 多月历史保留月数（1~12）
-        private readonly Action<bool> _netHistoryShowChanged;     // 是否显示「往月」那一行
-        private readonly Action<bool> _overlayUsageGraphChanged; // 已用走势 (taskbar + floating)
-        private readonly Action<string> _overlayGraphColorChanged; // 曲线颜色 (hex, null = 跟随系统)
+        // App 的接线口：初始值来自 ISettingsHost.CaptureSettings() 的快照，所有改动
+        // 走 ISettingsHost.Change*（替代原先 33 个回调委托 + 45 个初始值参数）。
+        private readonly ISettingsHost _host;
         private readonly List<Button> _graphSwatches = new List<Button>();
-        private readonly Action<IReadOnlyList<int>> _itemOrderChanged;
         private readonly List<MetricOrderItem> _itemOrderItems = new List<MetricOrderItem>();
         private MetricOrderItem _dragItem;
         private Point _dragStart;
-        private readonly Action<bool> _floatingChanged;       // 悬浮模式 (the whole form flips)
-        private readonly Action<bool> _floatingTopmostChanged; // 悬浮模式 → 置顶显示
-        private readonly Action<bool> _floatingOutOfBoundsChanged; // 悬浮模式 → 允许超出屏幕边界
-        private readonly Action<bool> _floatingEdgeHideChanged; // 悬浮模式 → 贴边隐藏
-        private readonly Action<bool> _floatingFullscreenHideChanged; // 悬浮模式 → 全屏时隐藏
-        private readonly Action<double> _floatingOpacityChanged; // 悬浮模式 → 透明度 (0.2–1.0)
-        private readonly Action<int> _intervalChanged;        // ms: 500 / 1000 / 2000
-        private readonly Action<int, bool> _samplingChanged;  // (overlay hit slot 0–4, enabled)
-        private readonly Action<bool> _mergeSamePathChanged;  // 合并相同程序
-        private readonly Action<int, int> _diskDisplayChanged; // (mode 0=平均 1=最高 2=特定, PhysicalDrive index)
-        private readonly Action<int, int> _gpuDisplayChanged;  // (mode 0=平均 1=最高 2=特定, "GPU N" number)
-        private readonly Action<int, int, bool> _gpuTaskbarContentChanged; // (content 0=使用率 1=温度 2=两者, 温度来源 -1=最高, 华氏度)
-        private readonly Action<string, string> _netAdapterChanged; // (adapter Id or "" = 自动, display name)
-        private readonly Action<bool> _publicIpLookupChanged;       // 公网 IP lookup
-        private readonly Action<bool, string, string> _clashApiChanged; // (enabled, controller address or "" = default, API secret)
-        private readonly Action<bool> _updateCheckChanged;  // 检查更新
-        private readonly Action<int> _updateSourceChanged;  // 0=CNB 1=GitHub
-        private readonly Action<Action<string>> _checkUpdateNow;   // 手动「立即检查」
-        // Reads SamplingController's latest snapshot — the About page's live
-        // CPU waveform; the same single-source push model as the detail windows.
-        private readonly Func<SystemSnapshot> _snapshotProvider;
         // 500ms single-shot debounce for the two Clash text boxes — a yaml write +
         // sampler retarget must not fire on every keystroke.
         private DispatcherTimer _clashDebounce;
@@ -115,143 +84,45 @@ namespace task_monitor
             public string Name { get; set; }
         }
 
-        /// <param name="overlayOnLeft">任务栏位置开关：开 = 按 anchor 摆放，关 = 固定最左端
-        /// <param name="anchorIndex">当前任务栏位置：下拉的选中索引
-        /// （旧配置的回退逻辑见 App.AnchorIndexOf）。</param>
-        /// <param name="placementChanged">每次用户改动都回报 (onLeft, anchor)；anchor 是下拉选中索引。</param>
-        /// <param name="autoStartOn">登录计划任务当前是否存在。</param>
-        /// <param name="autoStartChanged">回报请求的开/关；schtasks 失败时 App 调
-        /// <see cref="SyncAutoStart"/> 把开关拨回实际状态。</param>
-        /// <param name="themeIndex">0=跟随系统 (yaml null) 1=浅色 2=深色.</param>
-        /// <param name="compactLayout">Current 紧凑模式 state (yaml null = the off default).</param>
-        /// <param name="compactLayoutChanged">立即生效（两种形态一起重排重定尺寸）。</param>
-        /// <param name="showSeparators">Current 显示分割线 state (yaml null = the on default).</param>
-        /// <param name="showSeparatorsChanged">立即重绘，不改布局。</param>
-        /// <param name="itemOrder">Current slot order, shared by the taskbar and floating forms.</param>
-        /// <param name="itemOrderChanged">Reported once after a drag is dropped or the order is reset.</param>
-        /// <param name="floatingMode">Current 悬浮模式 state (yaml null = the off default).</param>
-        /// <param name="floatingChanged">App 会在另一种形态下重建窗口（任务栏子窗 ⟷ 桌面悬浮窗）。</param>
-        /// <param name="floatingTopmost">Current 置顶显示 state (yaml null = the on default);
-        /// floating form only.</param>
-        /// <param name="floatingTopmostChanged">Reported with the requested on/off — applied
-        /// live (no rebuild).</param>
-        /// <param name="floatingEdgeHide">Current 贴边隐藏 state (yaml null = the off
-        /// default); floating form only.</param>
-        /// <param name="floatingEdgeHideChanged">立即生效（任务栏线程按原位重算停靠边）。</param>
-        /// <param name="floatingFullscreenHide">Current 全屏时隐藏 state (yaml null = the on
-        /// default); floating form only.</param>
-        /// <param name="floatingFullscreenHideChanged">Reported with the requested on/off —
-        /// applied live (the taskbar thread's fullscreen probe runs at once, then per
-        /// tick).</param>
-        /// <param name="floatingOpacity">Current 透明度 as 0.2–1.0 (yaml null = 1.0, the
-        /// default); floating form only.</param>
-        /// <param name="floatingOpacityChanged">Reported with the new 0.2–1.0 opacity on every
-        /// slider step — App re-tints the widget live and persists debounced.</param>
-        /// <param name="intervalMs">Current sampling interval (500/1000/2000).</param>
-        /// <param name="intervalChanged">Reported with the new interval in ms.</param>
-        /// <param name="samplingMask">Current per-metric sampling mask (SystemSampler.Mask*
-        /// bits, in overlay hit-slot order).</param>
-        /// <param name="samplingChanged">Reported with (slot, enabled) on every 采样 toggle.</param>
-        /// <param name="mergeSamePath">Current 合并相同程序 state (yaml null = the on default).</param>
-        /// <param name="diskDisplayIndex">Current 磁盘显示方式 combo index: 0=所有磁盘平均
-        /// (yaml null) 1=最高利用率 2=特定磁盘.</param>
-        /// <param name="pickedDiskIndex">The PhysicalDrive index the 特定磁盘 picker shows
-        /// selected (yaml null = disk 0).</param>
-        /// <param name="disks">The currently present physical disks (from the latest
-        /// snapshot; null/empty when disk sampling is off) — the picker's items.</param>
-        /// <param name="diskDisplayChanged">Reported with (modeIndex, PhysicalDrive index)
-        /// on every 显示方式 / 特定磁盘 change.</param>
-        /// <param name="gpuDisplayIndex">Current GPU 显示方式 combo index: 0=所有 GPU 平均
-        /// 1=最高利用率 (yaml null, the default) 2=特定 GPU.</param>
-        /// <param name="pickedGpuIndex">The "GPU N" number the 特定 GPU picker shows selected
-        /// (yaml null = GPU 0).</param>
-        /// <param name="gpus">The currently present GPU adapters (from the latest snapshot;
-        /// null/empty when GPU sampling is off) — the picker's items.</param>
-        /// <param name="gpuDisplayChanged">Reported with (modeIndex, "GPU N" number) on
-        /// every 显示方式 / 特定 GPU change.</param>
-        /// <param name="gpuContentIndex">0=使用率 (yaml null, the default) 1=温度
-        /// 2=使用率+温度 — the 任务栏显示 combo.</param>
-        /// <param name="pickedGpuTempIndex">The 温度来源 pick: -1 = 最高温度 (yaml null,
-        /// the default), ≥0 = that "GPU N" number.</param>
-        /// <param name="gpuTempUnitIndex">0=摄氏度 (yaml null, the default) 1=华氏度.</param>
-        /// <param name="gpuTaskbarContentChanged">Reported with (contentIndex, 温度来源
-        /// pick, 华氏度) on every 任务栏显示 / 温度来源 / 温度单位 change.</param>
-        /// <param name="netAdapterId">The pinned adapter's NetworkInterface.Id (GUID);
-        /// null/empty = 自动.</param>
-        /// <param name="netAdapterName">The pinned adapter's display name, for the
-        /// （未连接） placeholder when it's absent.</param>
-        /// <param name="adapters">Every non-loopback adapter (Id + "Description (Name)"
-        /// label), enumerated by App on settings open — the combo's items.</param>
-        /// <param name="netAdapterChanged">Reported with (adapter Id or "" = 自动, its
-        /// display name) on every 适配器 change.</param>
-        /// <param name="publicIpLookupOn">The 公网 IP lookup switch state (yaml null = the
-        /// on default).</param>
-        /// <param name="publicIpLookupChanged">Reported with the requested on/off — takes
-        /// effect live (the poll thread drops its cached address and stops BOTH the HTTP
-        /// lookups and the 公网延迟 ICMP probe).</param>
-        /// <param name="clashEnabled">The Clash/Mihomo integration switch state (yaml
-        /// null = the on default).</param>
-        /// <param name="clashApiAddress">The Clash/Mihomo controller address
-        /// (host:port); null/empty = the 127.0.0.1:9090 default.</param>
-        /// <param name="clashApiSecret">The controller's API secret; null/empty = none.</param>
-        /// <param name="clashApiChanged">Reported with (enabled, address or "" = default,
-        /// secret) — the switch reports immediately, text edits debounced 500ms.</param>
-        /// <param name="updateCheckOn">Current 检查更新 state (yaml null = the on default).</param>
-        /// <param name="updateCheckChanged">Reported with the requested on/off — takes
-        /// effect on the next startup (the check runs once per launch).</param>
-        /// <param name="updateSourceIndex">0=CNB (yaml null, the default) 1=GitHub.</param>
-        /// <param name="snapshotProvider">Reads TaskbarWindow's LatestSnapshot (App's
-        /// lambda) — the About page's live CPU waveform.</param>
-        // internal: the signature mentions internal sampler types — App (same assembly) is
-        // the only caller; the window is never instantiated from XAML.
-        internal SettingsWindow(bool overlayOnLeft, int anchorIndex, Action<bool, int> placementChanged,
-            bool snapToStartSupported,
-            IReadOnlyList<TaskbarDisplayInfo> displays,
-            IReadOnlyList<TaskbarDisplaySelection> selectedDisplays,
-            Action<IReadOnlyList<TaskbarDisplaySelection>> displaySelectionChanged,
-            bool autoStartOn, Action<bool> autoStartChanged,
-            int themeIndex, Action<int> themeChanged,
-            bool compactLayout, Action<bool> compactLayoutChanged,
-            bool showSeparators, Action<bool> showSeparatorsChanged,
-            bool showNetMonthUsage, Action<bool> showNetMonthUsageChanged,
-            bool showNetTodayUsage, Action<bool> showNetTodayUsageChanged,
-            bool netUsageFixedGb, Action<bool> netUsageFixedGbChanged,
-            int netHistoryKeepMonths, Action<int> netHistoryKeepChanged,
-            bool netHistoryShow, Action<bool> netHistoryShowChanged,
-            bool overlayUsageGraph, Action<bool> overlayUsageGraphChanged,
-            string overlayGraphColor, Action<string> overlayGraphColorChanged,
-            IReadOnlyList<int> itemOrder, Action<IReadOnlyList<int>> itemOrderChanged,
-            bool floatingMode, Action<bool> floatingChanged,
-            bool floatingTopmost, Action<bool> floatingTopmostChanged,
-            bool floatingAllowOutOfBounds, Action<bool> floatingAllowOutOfBoundsChanged,
-            bool floatingEdgeHide, Action<bool> floatingEdgeHideChanged,
-            bool floatingFullscreenHide, Action<bool> floatingFullscreenHideChanged,
-            double floatingOpacity, Action<double> floatingOpacityChanged,
-            int intervalMs, Action<int> intervalChanged,
-            int samplingMask, Action<int, bool> samplingChanged,
-            bool mergeSamePath, Action<bool> mergeSamePathChanged,
-            int diskDisplayIndex, int pickedDiskIndex, IReadOnlyList<DiskInfo> disks,
-            Action<int, int> diskDisplayChanged,
-            int gpuDisplayIndex, int pickedGpuIndex, IReadOnlyList<GpuInfo> gpus,
-            Action<int, int> gpuDisplayChanged,
-            int gpuContentIndex, int pickedGpuTempIndex, int gpuTempUnitIndex,
-            Action<int, int, bool> gpuTaskbarContentChanged,
-            string netAdapterId, string netAdapterName,
-            IReadOnlyList<(string Id, string Label)> adapters,
-            Action<string, string> netAdapterChanged,
-            bool publicIpLookupOn, Action<bool> publicIpLookupChanged,
-            bool clashEnabled, string clashApiAddress, string clashApiSecret,
-            Action<bool, string, string> clashApiChanged,
-            bool updateCheckOn, Action<bool> updateCheckChanged,
-            int updateSourceIndex, Action<int> updateSourceChanged,
-            Action<Action<string>> checkUpdateNow,
-            Func<SystemSnapshot> snapshotProvider)
+        /// <summary>
+        /// 设置窗口的唯一构造入口：初始值来自 <see cref="ISettingsHost.CaptureSettings"/> 返回的快照，
+        /// 改动全部经 <see cref="ISettingsHost"/> 回报 App（任务栏右键菜单共用同一组 App 处理函数）。
+        /// </summary>
+        // internal: 签名涉及 internal 的 SettingsSnapshot / ISettingsHost — 只有 App 会 new 这个窗口。
+        internal SettingsWindow(ISettingsHost host)
         {
             InitializeComponent();
+
+            // 首次加载时把 SettingsExpander 的展开/折叠动画时长压成 0（只覆盖本窗口的资源查找）：
+            // iNKORE SettingsExpander 在 Loaded 时按当前 IsExpanded 跑一次动画 —— 折叠项会先
+            // 「可见且占版面」CollapseAnimationDuration(167ms) 再收起，窗口刚拉起那一帧下面的
+            // 版本水印被顶到页面底部、下一帧跳回；展开项也会从上方滑入。Loaded 事件之后
+            // （ContextIdle）撤掉覆盖，之后用户点展开/折叠仍走库默认时长（333/167ms）。
+            Resources["ExpandAnimationDuration"] = TimeSpan.Zero;
+            Resources["CollapseAnimationDuration"] = TimeSpan.Zero;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                Resources.Remove("ExpandAnimationDuration");
+                Resources.Remove("CollapseAnimationDuration");
+                // 展开项（如「检查更新」）的零时长 Expand 动画会停在起始位移 -ActualHeight
+                // （fromValue keyframe 与终值 keyframe 同一时刻竞争）→ 内容被平移到裁剪区外、
+                // 只剩一块空白占位；这里把已展开项内容的 Y 动画清掉，回到 0。
+                ForEachVisual<System.Windows.Controls.Expander>(this, exp =>
+                {
+                    if (!exp.IsExpanded) return;
+                    if (!(exp.Template?.FindName("ExpanderContent", exp) is FrameworkElement content)) return;
+                    if (content.RenderTransform is TranslateTransform tt)
+                        tt.BeginAnimation(TranslateTransform.YProperty, null);
+                });
+            }), System.Windows.Threading.DispatcherPriority.ContextIdle);
+
+            _host = host;
+            var init = host.CaptureSettings();
+
             // 版本水印（「通用」页底部那行淡字）：用运行时版本号，改版本不必动 XAML。
             //
-            // 2026-12-09（A 方案配套）：「检查更新」已改为只查本分支（yimeng007/TaskMonitor）。
-            // 分三段写，各自说一件事：
+            // 2026-12-09 起「检查更新」只查本分支（yimeng007/TaskMonitor）。
+            // 水印分三段写，各自说一件事：
             //   第一段  这是什么版本、基于哪个上游（带版本号）
             //   第二段  谁维护、更新只在哪发（不写网址，避免淡字里塞链接）
             //   第三段  想看上游就去「关于」页的最下面，那两个按钮可以跳转
@@ -260,44 +131,11 @@ namespace task_monitor
                 + " · 基于上游 linesoft2/TaskMonitor v2026.11.7.1（Apache-2.0）"
                 + "\n非官方发布 · 本版由 yimeng007 维护，更新只在此分支发布"
                 + "\n想看上游原版与致谢：点左下角「关于」，页底可跳转上游仓库与许可";
-            _placementChanged = placementChanged;
-            _displaySelectionChanged = displaySelectionChanged;
-            _autoStartChanged = autoStartChanged;
-            _themeChanged = themeChanged;
-            _compactChanged = compactLayoutChanged;
-            _showSeparatorsChanged = showSeparatorsChanged;
-            _showNetMonthUsageChanged = showNetMonthUsageChanged;
-            _showNetTodayUsageChanged = showNetTodayUsageChanged;
-            _netUsageFixedGbChanged = netUsageFixedGbChanged;
-            _netHistoryKeepChanged = netHistoryKeepChanged;
-            _netHistoryShowChanged = netHistoryShowChanged;
-            _overlayUsageGraphChanged = overlayUsageGraphChanged;
-            _overlayGraphColorChanged = overlayGraphColorChanged;
-            _itemOrderChanged = itemOrderChanged;
-            _floatingChanged = floatingChanged;
-            _floatingTopmostChanged = floatingTopmostChanged;
-            _floatingOutOfBoundsChanged = floatingAllowOutOfBoundsChanged;
-            _floatingEdgeHideChanged = floatingEdgeHideChanged;
-            _floatingFullscreenHideChanged = floatingFullscreenHideChanged;
-            _floatingOpacityChanged = floatingOpacityChanged;
-            _intervalChanged = intervalChanged;
-            _samplingChanged = samplingChanged;
-            _mergeSamePathChanged = mergeSamePathChanged;
-            _diskDisplayChanged = diskDisplayChanged;
-            _gpuDisplayChanged = gpuDisplayChanged;
-            _gpuTaskbarContentChanged = gpuTaskbarContentChanged;
-            _netAdapterChanged = netAdapterChanged;
-            _publicIpLookupChanged = publicIpLookupChanged;
-            _clashApiChanged = clashApiChanged;
-            _updateCheckChanged = updateCheckChanged;
-            _updateSourceChanged = updateSourceChanged;
-            _checkUpdateNow = checkUpdateNow;
-            _snapshotProvider = snapshotProvider;
 
-            OnLeftSwitch.IsOn = overlayOnLeft;
-            _configuredOnLeft = overlayOnLeft;       // 锁定期间界面会被改成「关」，解锁时按它恢复
-            AnchorCombo.SelectedIndex = anchorIndex < 0 || anchorIndex > 2 ? 0 : anchorIndex;
-            AnchorCombo.IsEnabled = overlayOnLeft;   // the anchor only matters while the switch is on
+            OnLeftSwitch.IsOn = init.OverlayOnLeft;
+            _configuredOnLeft = init.OverlayOnLeft;       // 锁定期间界面会被改成「关」，解锁时按它恢复
+            AnchorCombo.SelectedIndex = init.AnchorIndex < 0 || init.AnchorIndex > 2 ? 0 : init.AnchorIndex;
+            AnchorCombo.IsEnabled = init.OverlayOnLeft;   // the anchor only matters while the switch is on
             RefreshAnchorAvailability();
             // Classical (Win10) taskbar: 靠左 has a single spot (the task-buttons band's
             // 只有靠近开始按钮那一处），所以「任务栏位置」这个子项不存在，展开项会变成一个
@@ -307,7 +145,7 @@ namespace task_monitor
             // cleared first, or its template would claim the same children the moment it
             // applies.
             _onLeftHost = OnLeftExpander;
-            if (!snapToStartSupported)
+            if (!init.SnapToStartSupported)
             {
                 var icon = OnLeftExpander.HeaderIcon;
                 OnLeftExpander.HeaderIcon = null;
@@ -318,13 +156,13 @@ namespace task_monitor
                 OnLeftCard.Visibility = Visibility.Visible;
                 _onLeftHost = OnLeftCard;
             }
-            PopulateDisplayPicker(displays, selectedDisplays);
+            PopulateDisplayPicker(init.Displays, init.SelectedDisplays);
 
             // 外观页分组折叠（2026-11-16）：点标题收起/展开整组。默认全部展开。
             WireSection(SecTaskbarToggle, SecTaskbarBody, SecTaskbarChevronRotate, SecTaskbarSlide);
             WireSection(SecDisplayToggle, SecDisplayBody, SecDisplayChevronRotate, SecDisplaySlide);
 
-            AutoStartSwitch.IsOn = autoStartOn;
+            AutoStartSwitch.IsOn = init.AutoStartOn;
             RefreshAutoStartRepairButton();
 
             // 从压缩包临时目录里运行：这种「自启」绑上去就会随临时目录一起消失，
@@ -334,71 +172,58 @@ namespace task_monitor
                 AutoStartCard.Description = "当前在压缩包临时目录中运行，无法开启；请先把程序解压到文件夹再运行。";
                 AutoStartSwitch.IsEnabled = false;
             }
-            ThemeCombo.SelectedIndex = themeIndex < 0 || themeIndex > 2 ? 0 : themeIndex;
-            CompactSwitch.IsOn = compactLayout;
-            ShowSeparatorsSwitch.IsOn = showSeparators;
-            ShowMonthUsageSwitch.IsOn = showNetMonthUsage;
-            ShowTodayUsageSwitch.IsOn = showNetTodayUsage;
-            FixedGbSwitch.IsOn = netUsageFixedGb;
-            SelectNetHistoryKeep(netHistoryKeepMonths);
-            NetHistoryShowSwitch.IsOn = netHistoryShow;
-            OverlayUsageGraphSwitch.IsOn = overlayUsageGraph;
-            PopulateGraphSwatches(overlayGraphColor);
-            PopulateItemOrder(itemOrder);
-            FloatingSwitch.IsOn = floatingMode;
-            FloatingTopmostSwitch.IsOn = floatingTopmost;
-            // 置顶显示 only means anything in the floating form (the embedded overlay inherits
-            // 嵌在任务栏那条带子里），所以它跟着模式开关走 —— 和「任务栏位置」同一个形态。
-            FloatingTopmostCard.IsEnabled = floatingMode;
-            FloatingOutOfBoundsSwitch.IsOn = floatingAllowOutOfBounds;
-            FloatingOutOfBoundsCard.IsEnabled = floatingMode;
-            // …and so does 贴边隐藏 (the embedded overlay is anchored to the taskbar; it has
-            // no edges to dock to).
-            FloatingEdgeHideSwitch.IsOn = floatingEdgeHide;
-            FloatingEdgeHideCard.IsEnabled = floatingMode;
-            // …and so does 全屏时隐藏 (the embedded overlay sits in the taskbar, which a
-            // fullscreen app covers on its own).
-            FloatingFullscreenHideSwitch.IsOn = floatingFullscreenHide;
-            FloatingFullscreenHideCard.IsEnabled = floatingMode;
-            // …and so does 透明度 (the embedded overlay must match the opaque taskbar surface).
+            ThemeCombo.SelectedIndex = init.ThemeIndex < 0 || init.ThemeIndex > 2 ? 0 : init.ThemeIndex;
+            CompactSwitch.IsOn = init.CompactLayout;
+            ShowSeparatorsSwitch.IsOn = init.ShowSeparators;
+            ShowMonthUsageSwitch.IsOn = init.ShowNetMonthUsage;
+            ShowTodayUsageSwitch.IsOn = init.ShowNetTodayUsage;
+            FixedGbSwitch.IsOn = init.NetUsageFixedGb;
+            SelectNetHistoryKeep(init.NetHistoryKeepMonths);
+            NetHistoryShowSwitch.IsOn = init.NetHistoryShow;
+            OverlayUsageGraphSwitch.IsOn = init.OverlayUsageGraph;
+            PopulateGraphSwatches(init.OverlayGraphColor);
+            PopulateItemOrder(init.ItemOrder);
+            FloatingSwitch.IsOn = init.FloatingMode;
+            FloatingTopmostSwitch.IsOn = init.FloatingTopmost;
+            FloatingOutOfBoundsSwitch.IsOn = init.FloatingAllowOutOfBounds;
+            FloatingEdgeHideSwitch.IsOn = init.FloatingEdgeHide;
+            FloatingFullscreenHideSwitch.IsOn = init.FloatingFullscreenHide;
             // The slider stores whole percents (snapped); the ctor hands App back a 0.2–1.0
             // double. The readout text is set here because the guarded handler skips it.
-            FloatingOpacitySlider.Value = Math.Round(Math.Min(1.0, Math.Max(0.2, floatingOpacity)) * 100);
+            FloatingOpacitySlider.Value = Math.Round(Math.Min(1.0, Math.Max(0.2, init.FloatingOpacity)) * 100);
             FloatingOpacityText.Text = $"{FloatingOpacitySlider.Value:0}%";
-            FloatingOpacityCard.IsEnabled = floatingMode;
-            // …and the two are mutually exclusive: a floating widget is positioned by dragging,
-            // 由悬浮窗自己决定），所以开着的时候「任务栏位置开关 / 任务栏位置」都不起作用。
-            _onLeftHost.IsEnabled = !floatingMode;
-            DisplayExpander.IsEnabled = !floatingMode;
-            IntervalCombo.SelectedIndex = IntervalToIndex(intervalMs);
-            CpuSwitch.IsOn = (samplingMask & SystemSampler.MaskCpu) != 0;
-            RamSwitch.IsOn = (samplingMask & SystemSampler.MaskRam) != 0;
-            DiskSwitch.IsOn = (samplingMask & SystemSampler.MaskDisk) != 0;
-            GpuSwitch.IsOn = (samplingMask & SystemSampler.MaskGpu) != 0;
-            NetSwitch.IsOn = (samplingMask & SystemSampler.MaskNet) != 0;
-            MergeSwitch.IsOn = mergeSamePath;
-            DiskDisplayCombo.SelectedIndex = diskDisplayIndex < 0 || diskDisplayIndex > 2 ? 0 : diskDisplayIndex;
-            PopulateDiskPicker(disks, pickedDiskIndex);
+            // 悬浮模式对子卡片/互斥项的可用性（置顶显示/允许越界/贴边隐藏/全屏时隐藏/透明度 跟着模式；
+            // 任务栏位置开关/任务栏显示器 与悬浮模式互斥）—— 初始态也走同一个方法。
+            ApplyFloatingModeUi(init.FloatingMode);
+            IntervalCombo.SelectedIndex = IntervalToIndex(init.IntervalMs);
+            CpuSwitch.IsOn = (init.SamplingMask & SystemSampler.MaskCpu) != 0;
+            RamSwitch.IsOn = (init.SamplingMask & SystemSampler.MaskRam) != 0;
+            DiskSwitch.IsOn = (init.SamplingMask & SystemSampler.MaskDisk) != 0;
+            GpuSwitch.IsOn = (init.SamplingMask & SystemSampler.MaskGpu) != 0;
+            NetSwitch.IsOn = (init.SamplingMask & SystemSampler.MaskNet) != 0;
+            MergeSwitch.IsOn = init.MergeSamePath;
+            DiskDisplayCombo.SelectedIndex = init.DiskDisplayIndex < 0 || init.DiskDisplayIndex > 2 ? 0 : init.DiskDisplayIndex;
+            PopulateDiskPicker(init.Disks, init.PickedDiskIndex);
             DiskPickCombo.IsEnabled = DiskDisplayCombo.SelectedIndex == 2;
-            GpuDisplayCombo.SelectedIndex = gpuDisplayIndex < 0 || gpuDisplayIndex > 2 ? 1 : gpuDisplayIndex;
-            PopulateGpuPicker(gpus, pickedGpuIndex);
+            GpuDisplayCombo.SelectedIndex = init.GpuDisplayIndex < 0 || init.GpuDisplayIndex > 2 ? 1 : init.GpuDisplayIndex;
+            PopulateGpuPicker(init.Gpus, init.PickedGpuIndex);
             GpuPickCombo.IsEnabled = GpuDisplayCombo.SelectedIndex == 2;
             // 任务栏显示 + its two temperature sub-cards; the sub-cards are enabled only
             // while a temperature actually shows (the DiskPickCombo pattern).
-            GpuContentCombo.SelectedIndex = gpuContentIndex < 0 || gpuContentIndex > 2 ? 0 : gpuContentIndex;
-            PopulateGpuTempPicker(gpus, pickedGpuTempIndex);
-            GpuTempUnitCombo.SelectedIndex = gpuTempUnitIndex == 1 ? 1 : 0;
+            GpuContentCombo.SelectedIndex = init.GpuContentIndex < 0 || init.GpuContentIndex > 2 ? 0 : init.GpuContentIndex;
+            PopulateGpuTempPicker(init.Gpus, init.PickedGpuTempIndex);
+            GpuTempUnitCombo.SelectedIndex = init.GpuTempUnitIndex == 1 ? 1 : 0;
             GpuTempPickCombo.IsEnabled = GpuContentCombo.SelectedIndex != 0;
             GpuTempUnitCombo.IsEnabled = GpuContentCombo.SelectedIndex != 0;
-            PopulateNetAdapterPicker(adapters, netAdapterId, netAdapterName);
-            PublicIpSwitch.IsOn = publicIpLookupOn;
-            ClashSwitch.IsOn = clashEnabled;
-            ClashAddressBox.Text = clashApiAddress ?? "";
-            ClashSecretBox.Text = clashApiSecret ?? "";
-            SetClashInputsEnabled(clashEnabled);
-            UpdateCheckSwitch.IsOn = updateCheckOn;
-            UpdateSourceCombo.SelectedIndex = updateSourceIndex == 1 ? 1 : 0;
-            UpdateSourceCombo.IsEnabled = updateCheckOn;   // the source only matters while 检查更新 is on
+            PopulateNetAdapterPicker(init.Adapters, init.NetAdapterId, init.NetAdapterName);
+            PublicIpSwitch.IsOn = init.PublicIpLookupOn;
+            ClashSwitch.IsOn = init.ClashEnabled;
+            ClashAddressBox.Text = init.ClashApiAddress ?? "";
+            ClashSecretBox.Text = init.ClashApiSecret ?? "";
+            SetClashInputsEnabled(init.ClashEnabled);
+            UpdateCheckSwitch.IsOn = init.UpdateCheckOn;
+            UpdateSourceCombo.SelectedIndex = init.UpdateSourceIndex == 1 ? 1 : 0;
+            UpdateSourceCombo.IsEnabled = init.UpdateCheckOn;   // the source only matters while 检查更新 is on
             VersionText.Text = $"版本 {VersionInfo.Current}";   // AssemblyInformationalVersion — 与发版 tag 一致
             _loaded = true;
 
@@ -431,6 +256,17 @@ namespace task_monitor
 
             Activated += (s, e) => { if (_loaded) RefreshAnchorAvailability(); };
             Closed += (s, e) => { _alignWatch?.Stop(); _alignWatch = null; };
+        }
+
+        private static void ForEachVisual<T>(DependencyObject root, Action<T> action) where T : DependencyObject
+        {
+            int n = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < n; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is T match) action(match);
+                ForEachVisual(child, action);
+            }
         }
 
         private void PopulateItemOrder(IReadOnlyList<int> order)
@@ -482,7 +318,7 @@ namespace task_monitor
             return order;
         }
 
-        private void ReportItemOrder() => _itemOrderChanged?.Invoke(CurrentItemOrder());
+        private void ReportItemOrder() => _host.ChangeItemOrder(CurrentItemOrder());
 
         /// <summary>
         /// WiFi 查询日志（2026-11-29）：设置 → 采样项目 → 网络 → 「WiFi 查询日志」右侧按钮。
@@ -611,7 +447,7 @@ namespace task_monitor
             _itemOrderItems.Insert(newIndex, source);
             int[] order = CurrentItemOrder();
             PopulateItemOrder(order);
-            _itemOrderChanged?.Invoke(order);
+            _host.ChangeItemOrder(order);
             e.Handled = true;
         }
 
@@ -889,7 +725,7 @@ namespace task_monitor
                     selected.Add(new TaskbarDisplaySelection { Id = display.Id, Name = display.Name });
                 }
             }
-            _displaySelectionChanged?.Invoke(selected);
+            _host.ChangeTaskbarDisplays(selected);
         }
 
         private int CountCheckedDisplays()
@@ -1028,96 +864,85 @@ namespace task_monitor
 
         /// <summary>App pushes the real task state back after a failed schtasks call,
         /// without re-firing the change callback.</summary>
-        public void SyncAutoStart(bool on)
+        public void SyncAutoStart(bool on) => SyncToggle(AutoStartSwitch, on);
+
+        // 「外部（任务栏右键菜单 / App）改了 → 只回推界面」的统一写法：关掉 _loaded 屏蔽 Toggled 回调。
+        private void SyncToggle(ToggleSwitch sw, bool on)
         {
+            bool wasLoaded = _loaded;
             _loaded = false;
-            AutoStartSwitch.IsOn = on;
-            _loaded = true;
+            sw.IsOn = on;
+            _loaded = wasLoaded;
         }
 
-        /// <summary>悬浮模式 was flipped from the taskbar right-click menu: push the state
-        /// back (incl. the sub-card enablement the Toggled handler maintains) without
-        /// re-firing the change callback.</summary>
-        public void SyncFloatingMode(bool on)
+        // 悬浮模式对子卡片/互斥项的可用性约束只写在这一个方法里：ctor 初始态、
+        // FloatingSwitch_Toggled（设置页自己改）、SyncFloatingMode（任务栏右键菜单改）共用，
+        // 新增子卡片只改这一处（以前 ctor/Toggled/Sync 三处各写一遍，容易改一边忘一边）。
+        private void ApplyFloatingModeUi(bool on)
         {
-            _loaded = false;
-            FloatingSwitch.IsOn = on;
             FloatingTopmostCard.IsEnabled = on;
             FloatingOutOfBoundsCard.IsEnabled = on;
             FloatingEdgeHideCard.IsEnabled = on;
             FloatingFullscreenHideCard.IsEnabled = on;
             FloatingOpacityCard.IsEnabled = on;
-            _onLeftHost.IsEnabled = !on;
+            _onLeftHost.IsEnabled = !on;                 // anchors don't apply to a dragged widget
             DisplayExpander.IsEnabled = !on;
-            _loaded = true;
+        }
+
+        /// <summary>悬浮模式 was flipped from the taskbar right-click menu: push the state
+        /// back (incl. the sub-card enablement) without re-firing the change callback.</summary>
+        public void SyncFloatingMode(bool on)
+        {
+            SyncToggle(FloatingSwitch, on);
+            ApplyFloatingModeUi(on);
         }
 
         /// <summary>置顶显示 was flipped from the taskbar right-click menu, without
         /// re-firing the change callback.</summary>
-        public void SyncFloatingTopmost(bool on)
-        {
-            _loaded = false;
-            FloatingTopmostSwitch.IsOn = on;
-            _loaded = true;
-        }
+        public void SyncFloatingTopmost(bool on) => SyncToggle(FloatingTopmostSwitch, on);
 
         /// <summary>贴边隐藏 was flipped from the taskbar right-click menu, without
         /// re-firing the change callback.</summary>
-        public void SyncFloatingEdgeHide(bool on)
-        {
-            _loaded = false;
-            FloatingEdgeHideSwitch.IsOn = on;
-            _loaded = true;
-        }
+        public void SyncFloatingEdgeHide(bool on) => SyncToggle(FloatingEdgeHideSwitch, on);
 
         /// <summary>全屏时隐藏 was flipped from the taskbar right-click menu, without
         /// re-firing the change callback.</summary>
-        public void SyncFloatingFullscreenHide(bool on)
-        {
-            _loaded = false;
-            FloatingFullscreenHideSwitch.IsOn = on;
-            _loaded = true;
-        }
+        public void SyncFloatingFullscreenHide(bool on) => SyncToggle(FloatingFullscreenHideSwitch, on);
 
         /// <summary>紧凑模式 was flipped from the taskbar right-click menu, without
         /// re-firing the change callback.</summary>
-        public void SyncCompactLayout(bool on)
-        {
-            _loaded = false;
-            CompactSwitch.IsOn = on;
-            _loaded = true;
-        }
+        public void SyncCompactLayout(bool on) => SyncToggle(CompactSwitch, on);
 
         private void CompactSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _compactChanged?.Invoke(CompactSwitch.IsOn);
+            _host.ChangeCompactLayout(CompactSwitch.IsOn);
         }
 
         private void ShowSeparatorsSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _showSeparatorsChanged?.Invoke(ShowSeparatorsSwitch.IsOn);
+            _host.ChangeShowSeparators(ShowSeparatorsSwitch.IsOn);
         }
 
         private void ShowMonthUsageSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _showNetMonthUsageChanged?.Invoke(ShowMonthUsageSwitch.IsOn);
+            _host.ChangeShowNetMonthUsage(ShowMonthUsageSwitch.IsOn);
             RefreshNetUsageUnitAvailability();
         }
 
         private void ShowTodayUsageSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _showNetTodayUsageChanged?.Invoke(ShowTodayUsageSwitch.IsOn);
+            _host.ChangeShowNetTodayUsage(ShowTodayUsageSwitch.IsOn);
             RefreshNetUsageUnitAvailability();
         }
 
         private void FixedGbSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _netUsageFixedGbChanged?.Invoke(FixedGbSwitch.IsOn);
+            _host.ChangeNetUsageFixedGb(FixedGbSwitch.IsOn);
         }
 
         /// <summary>
@@ -1128,13 +953,13 @@ namespace task_monitor
         private void NetHistoryShowSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _netHistoryShowChanged?.Invoke(NetHistoryShowSwitch.IsOn);
+            _host.ChangeShowNetHistory(NetHistoryShowSwitch.IsOn);
         }
 
         private void NetHistoryKeepCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_loaded) return;
-            _netHistoryKeepChanged?.Invoke(SelectedNetHistoryKeep());
+            _host.ChangeNetHistoryKeepMonths(SelectedNetHistoryKeep());
         }
 
         private int SelectedNetHistoryKeep()
@@ -1183,7 +1008,7 @@ namespace task_monitor
         private void OverlayUsageGraphSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _overlayUsageGraphChanged?.Invoke(OverlayUsageGraphSwitch.IsOn);
+            _host.ChangeOverlayUsageGraph(OverlayUsageGraphSwitch.IsOn);
         }
 
         // 曲线颜色：6 个预设 + 跟随系统。它们是用精简模板的 Button（见 XAML 里的
@@ -1221,7 +1046,7 @@ namespace task_monitor
             if (!_loaded) return;
             string hex = ((sender as Button)?.Tag as string ?? string.Empty).Trim();
             SetGraphSwatchSelection(hex);
-            _overlayGraphColorChanged?.Invoke(string.IsNullOrEmpty(hex) ? null : hex);
+            _host.ChangeOverlayGraphColor(string.IsNullOrEmpty(hex) ? null : hex);
         }
 
         /// <summary>左对齐任务栏下"位置选择"整体失效 → 把开关锁死（自动关闭、点了弹回并提示去改系统设置），
@@ -1391,7 +1216,7 @@ namespace task_monitor
                     _suppressToggle = true;
                     OnLeftSwitch.IsOn = _configuredOnLeft;
                     _suppressToggle = false;
-                    _placementChanged?.Invoke(_configuredOnLeft, Math.Max(0, AnchorCombo.SelectedIndex));
+                    _host.ChangeOverlayPlacement(_configuredOnLeft, Math.Max(0, AnchorCombo.SelectedIndex));
                 }
                 AnchorCombo.IsEnabled = OnLeftSwitch.IsOn;
             }
@@ -1699,19 +1524,19 @@ namespace task_monitor
 
             AnchorCombo.IsEnabled = OnLeftSwitch.IsOn;
             _configuredOnLeft = OnLeftSwitch.IsOn;   // 解锁状态下用户的选择才算「真正的配置」
-            _placementChanged?.Invoke(OnLeftSwitch.IsOn, Math.Max(0, AnchorCombo.SelectedIndex));
+            _host.ChangeOverlayPlacement(OnLeftSwitch.IsOn, Math.Max(0, AnchorCombo.SelectedIndex));
         }
 
         private void AnchorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_loaded) return;
-            _placementChanged?.Invoke(OnLeftSwitch.IsOn, Math.Max(0, AnchorCombo.SelectedIndex));
+            _host.ChangeOverlayPlacement(OnLeftSwitch.IsOn, Math.Max(0, AnchorCombo.SelectedIndex));
         }
 
         private void AutoStartSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _autoStartChanged?.Invoke(AutoStartSwitch.IsOn);
+            _host.ChangeAutoStart(AutoStartSwitch.IsOn);
             RefreshAutoStartRepairButton();
         }
 
@@ -1755,44 +1580,38 @@ namespace task_monitor
         private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_loaded) return;
-            _themeChanged?.Invoke(ThemeCombo.SelectedIndex);
+            _host.ChangeTheme(ThemeCombo.SelectedIndex);
         }
 
         private void FloatingSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            FloatingTopmostCard.IsEnabled = FloatingSwitch.IsOn;
-            FloatingOutOfBoundsCard.IsEnabled = FloatingSwitch.IsOn;
-            FloatingEdgeHideCard.IsEnabled = FloatingSwitch.IsOn;
-            FloatingFullscreenHideCard.IsEnabled = FloatingSwitch.IsOn;
-            FloatingOpacityCard.IsEnabled = FloatingSwitch.IsOn;
-            _onLeftHost.IsEnabled = !FloatingSwitch.IsOn;   // anchors don't apply to a dragged widget
-            DisplayExpander.IsEnabled = !FloatingSwitch.IsOn;
-            _floatingChanged?.Invoke(FloatingSwitch.IsOn);
+            ApplyFloatingModeUi(FloatingSwitch.IsOn);
+            _host.ChangeFloatingMode(FloatingSwitch.IsOn);
         }
 
         private void FloatingTopmostSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _floatingTopmostChanged?.Invoke(FloatingTopmostSwitch.IsOn);
+            _host.ChangeFloatingTopmost(FloatingTopmostSwitch.IsOn);
         }
 
         private void FloatingOutOfBoundsSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _floatingOutOfBoundsChanged?.Invoke(FloatingOutOfBoundsSwitch.IsOn);
+            _host.ChangeFloatingAllowOutOfBounds(FloatingOutOfBoundsSwitch.IsOn);
         }
 
         private void FloatingEdgeHideSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _floatingEdgeHideChanged?.Invoke(FloatingEdgeHideSwitch.IsOn);
+            _host.ChangeFloatingEdgeHide(FloatingEdgeHideSwitch.IsOn);
         }
 
         private void FloatingFullscreenHideSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _floatingFullscreenHideChanged?.Invoke(FloatingFullscreenHideSwitch.IsOn);
+            _host.ChangeFloatingFullscreenHide(FloatingFullscreenHideSwitch.IsOn);
         }
 
         // 悬浮模式 → 透明度 slider: fires per step while dragging, and each step is reported
@@ -1802,13 +1621,13 @@ namespace task_monitor
         {
             if (!_loaded) return;
             FloatingOpacityText.Text = $"{FloatingOpacitySlider.Value:0}%";
-            _floatingOpacityChanged?.Invoke(FloatingOpacitySlider.Value / 100.0);
+            _host.ChangeFloatingOpacity(FloatingOpacitySlider.Value / 100.0);
         }
 
         private void IntervalCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_loaded) return;
-            _intervalChanged?.Invoke(IndexToInterval(IntervalCombo.SelectedIndex));
+            _host.ChangeSampleInterval(IndexToInterval(IntervalCombo.SelectedIndex));
         }
 
         // 检查更新 toggle: reports immediately (persisted for the NEXT startup's check)
@@ -1817,16 +1636,16 @@ namespace task_monitor
         {
             if (!_loaded) return;
             UpdateSourceCombo.IsEnabled = UpdateCheckSwitch.IsOn;
-            _updateCheckChanged?.Invoke(UpdateCheckSwitch.IsOn);
+            _host.ChangeUpdateCheck(UpdateCheckSwitch.IsOn);
         }
 
         // 手动「立即检查」：不看开关；结果写回卡片里的小字，不做弹窗（避免打断）。
         private void CheckNowButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_checkUpdateNow == null) return;
+            if (_host == null) return;
             CheckNowButton.IsEnabled = false;
             UpdateCheckResultText.Text = "检查中…";
-            _checkUpdateNow(result =>
+            _host.CheckUpdateNow(result =>
             {
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -1846,7 +1665,7 @@ namespace task_monitor
         private void UpdateSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_loaded) return;
-            _updateSourceChanged?.Invoke(UpdateSourceCombo.SelectedIndex);
+            _host.ChangeUpdateSource(UpdateSourceCombo.SelectedIndex);
         }
 
         // One handler for all five 采样 toggles — the switch's Tag carries the overlay
@@ -1865,14 +1684,14 @@ namespace task_monitor
                     _loaded = true;
                     return;
                 }
-                _samplingChanged?.Invoke(slot, sw.IsOn);
+                _host.ChangeMetricSampling(slot, sw.IsOn);
             }
         }
 
         private void MergeSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _mergeSamePathChanged?.Invoke(MergeSwitch.IsOn);
+            _host.ChangeMergeSamePath(MergeSwitch.IsOn);
         }
 
         // 磁盘 → 显示方式 combo: 0=所有磁盘平均 1=最高利用率 2=特定磁盘 (the picker below
@@ -1881,7 +1700,7 @@ namespace task_monitor
         {
             if (!_loaded) return;
             DiskPickCombo.IsEnabled = DiskDisplayCombo.SelectedIndex == 2;
-            _diskDisplayChanged?.Invoke(DiskDisplayCombo.SelectedIndex, PickedDiskIndex());
+            _host.ChangeDiskDisplay(DiskDisplayCombo.SelectedIndex, PickedDiskIndex());
         }
 
         private void DiskPickCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1889,7 +1708,7 @@ namespace task_monitor
             if (!_loaded) return;
             // Re-picking only matters while 特定磁盘 is the active mode.
             if (DiskDisplayCombo.SelectedIndex != 2) return;
-            _diskDisplayChanged?.Invoke(2, PickedDiskIndex());
+            _host.ChangeDiskDisplay(2, PickedDiskIndex());
         }
 
         // GPU → 显示方式 combo: 0=所有 GPU 平均 1=最高利用率 2=特定 GPU (the GPU default is
@@ -1898,7 +1717,7 @@ namespace task_monitor
         {
             if (!_loaded) return;
             GpuPickCombo.IsEnabled = GpuDisplayCombo.SelectedIndex == 2;
-            _gpuDisplayChanged?.Invoke(GpuDisplayCombo.SelectedIndex, PickedGpuIndex());
+            _host.ChangeGpuDisplay(GpuDisplayCombo.SelectedIndex, PickedGpuIndex());
         }
 
         private void GpuPickCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1906,7 +1725,7 @@ namespace task_monitor
             if (!_loaded) return;
             // Re-picking only matters while 特定 GPU is the active mode.
             if (GpuDisplayCombo.SelectedIndex != 2) return;
-            _gpuDisplayChanged?.Invoke(2, PickedGpuIndex());
+            _host.ChangeGpuDisplay(2, PickedGpuIndex());
         }
 
         // GPU → 任务栏显示 combo: 0=使用率（默认） 1=温度 2=使用率 + 温度 — 温度 replaces
@@ -1918,7 +1737,7 @@ namespace task_monitor
             bool tempShows = GpuContentCombo.SelectedIndex != 0;
             GpuTempPickCombo.IsEnabled = tempShows;
             GpuTempUnitCombo.IsEnabled = tempShows;
-            _gpuTaskbarContentChanged?.Invoke(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
+            _host.ChangeGpuTaskbarContent(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
                 GpuTempUnitCombo.SelectedIndex == 1);
         }
 
@@ -1928,7 +1747,7 @@ namespace task_monitor
         {
             if (!_loaded) return;
             if (GpuContentCombo.SelectedIndex == 0) return;
-            _gpuTaskbarContentChanged?.Invoke(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
+            _host.ChangeGpuTaskbarContent(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
                 GpuTempUnitCombo.SelectedIndex == 1);
         }
 
@@ -1938,7 +1757,7 @@ namespace task_monitor
         {
             if (!_loaded) return;
             if (GpuContentCombo.SelectedIndex == 0) return;
-            _gpuTaskbarContentChanged?.Invoke(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
+            _host.ChangeGpuTaskbarContent(GpuContentCombo.SelectedIndex, PickedGpuTempIndex(),
                 GpuTempUnitCombo.SelectedIndex == 1);
         }
 
@@ -1950,7 +1769,7 @@ namespace task_monitor
             if (!_loaded) return;
             var item = NetAdapterCombo.SelectedItem as ComboBoxItem;
             string id = item?.Tag as string ?? "";
-            _netAdapterChanged?.Invoke(id, id.Length == 0 ? null : item.Content as string);
+            _host.ChangeNetAdapter(id, id.Length == 0 ? null : item.Content as string);
         }
 
         // The 公网 IP switch: a discrete action, so it reports immediately (same as the
@@ -1959,7 +1778,7 @@ namespace task_monitor
         private void PublicIpSwitch_Toggled(object sender, RoutedEventArgs e)
         {
             if (!_loaded) return;
-            _publicIpLookupChanged?.Invoke(PublicIpSwitch.IsOn);
+            _host.ChangePublicIpLookup(PublicIpSwitch.IsOn);
         }
 
         // The Clash/Mihomo switch: a discrete action, so it reports immediately (the text
@@ -1968,7 +1787,7 @@ namespace task_monitor
         {
             if (!_loaded) return;
             SetClashInputsEnabled(ClashSwitch.IsOn);
-            _clashApiChanged?.Invoke(ClashSwitch.IsOn, ClashAddressBox.Text.Trim(), ClashSecretBox.Text.Trim());
+            _host.ChangeClashApi(ClashSwitch.IsOn, ClashAddressBox.Text.Trim(), ClashSecretBox.Text.Trim());
         }
 
         private void SetClashInputsEnabled(bool on)
@@ -1990,7 +1809,7 @@ namespace task_monitor
                 _clashDebounce.Tick += (s2, e2) =>
                 {
                     _clashDebounce.Stop();
-                    _clashApiChanged?.Invoke(ClashSwitch.IsOn, ClashAddressBox.Text.Trim(), ClashSecretBox.Text.Trim());
+                    _host.ChangeClashApi(ClashSwitch.IsOn, ClashAddressBox.Text.Trim(), ClashSecretBox.Text.Trim());
                 };
             }
             _clashDebounce.Stop();
@@ -2098,7 +1917,7 @@ namespace task_monitor
         internal void RefreshAbout()
         {
             if (AboutPage.Visibility != Visibility.Visible) return;
-            var s = _snapshotProvider?.Invoke();
+            var s = _host.LatestSnapshot();
             var history = s?.CpuHistory;
             double w = LiveWave.ActualWidth, h = LiveWave.ActualHeight;
             if (history == null || history.Length < 2 || w < 10 || h < 10)

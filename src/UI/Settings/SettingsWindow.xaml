@@ -52,7 +52,7 @@
             <!-- 间距：上方 26 与上一组拉开、下方 12 托住卡片（收起时两组标题之间就是这个 12+26） -->
             <Setter Property="Margin" Value="1,0,0,6" />
             <Setter Property="Cursor" Value="Hand" />
-            <!-- 去掉点击后的虚线焦点框（2026-11-16 截图发现） -->
+            <!-- 去掉点击后的虚线焦点框（2026-11-16 发现） -->
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Focusable" Value="False" />
             <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
@@ -204,7 +204,7 @@
 
                         <!-- 检查更新: takes effect on the NEXT startup (the check runs once per
                              launch); off also disables the 立即检查 row inside. -->
-                        <!-- 2026-12-09（A 方案）：检查的是**本分支**（yimeng007/TaskMonitor），
+                        <!-- 2026-12-09 起：检查的是**本分支**（yimeng007/TaskMonitor），
                              不再查上游 linesoft2 —— 查上游会把用户引去装官方原版，
                              本分支的界面修复全部丢失。上游动向请自己去看上游仓库。 -->
                         <ui:SettingsExpander Header="检查更新"
@@ -216,8 +216,8 @@
                             </ui:SettingsExpander.HeaderIcon>
                             <ui:ToggleSwitch x:Name="UpdateCheckSwitch" Toggled="UpdateCheckSwitch_Toggled" />
                             <ui:SettingsExpander.Items>
-                                <!-- 2026-12-09（A 方案）：本分支只有 GitHub 一个源，
-                                     下拉保留但不可见 —— 代码里仍引用它（SelectedIndex / IsEnabled），
+                                <!-- 本分支只有 GitHub 一个源，下拉保留但不可见 ——
+                                     代码里仍引用它（SelectedIndex / IsEnabled），
                                      删控件会编译失败，隐藏是最小改动。 -->
                                 <ui:SettingsCard Header="更新源" Visibility="Collapsed">
                                     <ComboBox x:Name="UpdateSourceCombo" MinWidth="140" SelectionChanged="UpdateSourceCombo_SelectionChanged">
@@ -893,6 +893,9 @@
 
                         <ui:SettingsCard Header="导出诊断包"
                                          Description="把日志、设置和系统信息打成一个压缩包，放到桌面。">
+                            <ui:SettingsCard.HeaderIcon>
+                                <ui:FontIcon Icon="{x:Static ui:FluentSystemIcons.ArrowExportUp_20_Regular}" />
+                            </ui:SettingsCard.HeaderIcon>
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="ExportResultText" FontSize="12"
                                            VerticalAlignment="Center" Margin="0,0,10,0"

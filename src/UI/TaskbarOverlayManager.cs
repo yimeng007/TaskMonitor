@@ -147,7 +147,7 @@ namespace task_monitor
             {
                 // 120ms 足够正常退出走完（实测 10~27ms）；线程都是 IsBackground=true，没等到也会
                 // 随进程结束。但超时意味着 TeardownOverlay 可能没跑完 → 任务按钮带可能保持收缩，
-                // 所以用 WARN 并把后果写进消息，别再让这条线索只躺在 Debug 里（B11/B12）。
+                // 所以用 WARN 并把后果写进消息，别再让这条线索只躺在 Debug 里。
                 if (entry.Thread != null && entry.Thread.IsAlive && !entry.Thread.Join(120))
                     Logger.WarnOnce("overlay-stop-timeout-" + entry.Id,
                         $"覆盖层线程退出等待超时（{entry.Id}）——TeardownOverlay 可能未跑完，任务按钮带可能保持收缩");

@@ -100,8 +100,25 @@
         <!-- Bidirectional throughput chart: ↑ upload grows up from the centerline (upper half),
              ↓ download mirrors down (lower half). Two colors, each half auto-scaled to its own
              peak (annotated at the top/bottom edge). 60s history. -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0" Height="124">
+        <Border x:Name="ChartHost" Background="Transparent" BorderThickness="0" Padding="0" Height="124">
             <local:NetThroughputChart x:Name="NetChart" Background="Transparent" />
+        </Border>
+
+        <!-- A+C 断网占位：网络断开时替代图表+连接表，显示提示与断开计时；恢复联网自动隐藏 -->
+        <Border x:Name="DisconnectPanel" Height="124" Visibility="Collapsed"
+                Background="Transparent" BorderThickness="0">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                <TextBlock Text="⚠" FontSize="22" HorizontalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <TextBlock Text="网络已断开，恢复后将自动显示" FontSize="13" Margin="0,6,0,0"
+                           HorizontalAlignment="Center" />
+                <TextBlock x:Name="DisconnectTimer" Text="已断开 00:00:00" FontSize="11" Margin="0,3,0,0"
+                           HorizontalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <TextBlock Text="检查 Wi‑Fi / 网线 / 代理设置" FontSize="10.5" Margin="0,5,0,0"
+                           HorizontalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+            </StackPanel>
         </Border>
 
         <!-- Connection info band (NetInfoSampler — refreshed ~1 Hz on its own background
@@ -174,7 +191,7 @@
             </TextBlock>
 
             <!-- 本机 / 公网 IPv4：原本各占一格（Row2 的 col0 / col1）。IP 一长就压到右列上，
-                 变成「192.168.163.128公网 IPv4：…」粘成一句（2026-11-16 虚拟机截图）。
+                 变成「192.168.x.x公网 IPv4：…」粘成一句（2026-11-16 虚拟机实测）。
                  改成 WrapPanel 跨两列：宽度够就并排，不够则**整块**折行，IP 本身永远不被切断。 -->
             <WrapPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" Margin="0,0,0,8" MinHeight="17" VerticalAlignment="Center">
             <StackPanel Orientation="Horizontal" Margin="0,0,16,0">

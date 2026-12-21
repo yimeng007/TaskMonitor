@@ -32,7 +32,7 @@ namespace task_monitor
     /// exit is via the overlay's right-click menu. Clicks on the overlay are marshaled
     /// here onto the UI thread to show the on-demand <see cref="DetailWindow"/>.
     /// </summary>
-    public partial class App : Application
+    public partial class App : Application, ISettingsHost
     {
         private readonly SamplingController _sampling = new SamplingController();
         private TaskbarOverlayManager _taskbars;
@@ -176,7 +176,7 @@ namespace task_monitor
             Logger.Info(Logger.LogChannel.Diag,
                 "diag 只记录异常：心跳停滞 / 停滞位置 / 取证栈 / 恢复；没有这些行 = 本次运行正常");
             Logger.Info($"启动 — 版本 {VersionInfo.Current}，OS {Environment.OSVersion}，Win11+={TaskbarWindow.IsWin11OrLater}");
-            // B2（评审）：用户问"配置/日志去哪了"时，日志必须能回答 —— 数据目录可能是
+            // 用户想知道"配置/日志去哪了"时，日志必须能回答 —— 数据目录可能是
             // exe 旁边（绿色便携），也可能是 %LOCALAPPDATA%\TaskMonitor（桌面/只读目录运行时）。
             Logger.Info($"数据目录：{AppPaths.DataDir}（来源={(AppPaths.UsingUserDataDir ? "LOCALAPPDATA" : "exe 旁")}）");
 
@@ -525,7 +525,7 @@ namespace task_monitor
         private void TrySaveConfig()
         {
             try { _config.Save(); }
-            catch (Exception ex) { Logger.Warn("settings.yaml 保存失败（下次启动将再询问）", ex); }
+            catch (Exception ex) { Logger.Warn("settings.yaml 保存失败（已重试 5 次仍失败，保留旧文件；下次保存再试）", ex); }
         }
 
         /// <summary>
@@ -817,7 +817,7 @@ namespace task_monitor
             if (skipTray)
             {
                 Logger.Info("极速退出：会话结束，直接终止进程");
-                // B1（评审）：注销/关机走这条路径时原来不写分割线，日志里只有「启动」没有「退出」，
+                // 注销/关机走这条路径时原来不写分割线，日志里只有「启动」没有「退出」，
                 // 事后看起来像崩溃。补一条，写在进程终止之前。
                 Logger.SessionMark("退出（极速）");
                 Environment.Exit(0);
@@ -826,7 +826,7 @@ namespace task_monitor
 
         /// 检测 StartAllBack / ExplorerPatcher 这类"重写任务栏"的工具，提示一次改用悬浮模式。
         /// 依据：它们接管了任务栏的坐标与窗口结构，本程序嵌入任务栏会与它们抢布局
-        /// （上游 issue #2；实测见 资料/03-技术资料/上游issue清查/#2-与StartAllBack不兼容.md）。
+        /// （上游 issue #2；与 StartAllBack 不兼容的实测记录见上游 issue）。
         /// </summary>
         private void OfferFloatingModeIfThirdPartyTaskbar()
         {
@@ -934,7 +934,7 @@ namespace task_monitor
                     default:   // ExplorerPatcher 及其他
                         candidates = new[]
                         {
-                            Path.Combine(local, "ExplorerPatcher", "ep_setup.exe"),
+                            Path.Combine(pf, "ExplorerPatcher", "ep_setup.exe"),
                         };
                         break;
                 }
@@ -984,11 +984,11 @@ namespace task_monitor
                 string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
                 string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
-                // 2026-12-08 重修（用户实测 + 联网核对四家官方文档）：
+                // 2026-12-08 重修（实测 + 核对四家官方文档）：
                 //
                 // 判定原则：**认「主程序可执行文件」**，不认目录、不认配置目录、不认注册表键。
                 //   原因：卸载器普遍会留下目录 / 配置 / 注册表键，只判这些会把「已卸载」判成「装着」，
-                //        于是位置开关被灰掉、提示「已锁定」，用户无从解除（本次实测就是这种情况）。
+                //        于是位置开关被灰掉、提示「已锁定」，用户无从解除（实测即此情况）。
                 //
                 // 四家实际路径（均已核对官方文档 / 安装包清单）：
                 //   StartAllBack   %LOCALAPPDATA%\StartAllBack\StartAllBackCfg.exe
@@ -1504,92 +1504,7 @@ namespace task_monitor
                 _settings.Activate();
                 return;
             }
-            var displays = TaskbarDisplayCatalog.GetDisplays();
-            _settings = new SettingsWindow(
-                  overlayOnLeft: _config.OverlayOnLeft != false,
-                  anchorIndex: EffectiveAnchorIndex(),
-                  placementChanged: OnOverlayPlacementChanged,
-                  snapToStartSupported: SupportsSnapToStart(displays, _config.TaskbarDisplays),
-                  displays: displays,
-                  selectedDisplays: _config.TaskbarDisplays,
-                  displaySelectionChanged: OnTaskbarDisplaysChanged,
-                  autoStartOn: StartupTask.IsEnabledForCurrentExe(),
-                  autoStartChanged: OnAutoStartChanged,
-                  themeIndex: ThemeIndexOf(_config.Theme),
-                  themeChanged: OnThemeChanged,
-                  compactLayout: _config.CompactLayout == true,
-                  compactLayoutChanged: OnCompactLayoutChanged,
-                  showSeparators: _config.ShowSeparators != false,
-                  showSeparatorsChanged: OnShowSeparatorsChanged,
-                  showNetMonthUsage: _config.ShowNetMonthUsage == true,
-                  showNetMonthUsageChanged: OnShowNetMonthUsageChanged,
-                  showNetTodayUsage: _config.ShowNetTodayUsage == true,
-                  showNetTodayUsageChanged: OnShowNetTodayUsageChanged,
-                  netUsageFixedGb: _config.NetUsageFixedGb == true,
-                  netUsageFixedGbChanged: OnNetUsageFixedGbChanged,
-                  netHistoryKeepMonths: _config.NetHistoryKeepMonths ?? NetHistory.DefaultKeepMonths,
-                  netHistoryKeepChanged: OnNetHistoryKeepMonthsChanged,
-                  netHistoryShow: _config.ShowNetHistory == true,
-                  netHistoryShowChanged: OnShowNetHistoryChanged,
-                  overlayUsageGraph: _config.OverlayUsageGraph == true,
-                  overlayUsageGraphChanged: OnOverlayUsageGraphChanged,
-                  overlayGraphColor: _config.OverlayGraphColor,
-                  overlayGraphColorChanged: OnOverlayGraphColorChanged,
-                  itemOrder: _config.ItemOrder,
-                  itemOrderChanged: OnItemOrderChanged,
-                  floatingMode: _config.FloatingMode == true,
-                  floatingChanged: OnFloatingModeChanged,
-                  floatingTopmost: _config.FloatingTopmost != false,
-                  floatingTopmostChanged: OnFloatingTopmostChanged,
-                  floatingAllowOutOfBounds: _config.FloatingAllowOutOfBounds == true,
-                  floatingAllowOutOfBoundsChanged: OnFloatingAllowOutOfBoundsChanged,
-                  floatingEdgeHide: _config.FloatingEdgeHide == true,
-                  floatingEdgeHideChanged: OnFloatingEdgeHideChanged,
-                  floatingFullscreenHide: _config.FloatingFullscreenHide != false,
-                  floatingFullscreenHideChanged: OnFloatingFullscreenHideChanged,
-                  floatingOpacity: _config.FloatingOpacity ?? 1.0,
-                  floatingOpacityChanged: OnFloatingOpacityChanged,
-                  intervalMs: _config.SampleIntervalMs ?? 1000,
-                  intervalChanged: OnSampleIntervalChanged,
-                  samplingMask: SamplingMaskOf(_config),
-                  samplingChanged: OnMetricSamplingChanged,
-                  mergeSamePath: _config.MergeSamePathProcesses != false,
-                  mergeSamePathChanged: OnMergeSamePathChanged,
-                // The 特定磁盘 picker's items come from the latest snapshot's disk list
-                // (empty while disk sampling is off — the picker then keeps only the
-                // stored pick's （未连接） placeholder).
-                  diskDisplayIndex: DiskDisplayModeIndexOf(_config),
-                  pickedDiskIndex: _config.DiskDisplayIndex ?? 0,
-                  disks: _sampling.LatestSnapshot?.Disks,
-                  diskDisplayChanged: OnDiskDisplayChanged,
-                // Same for the 特定 GPU picker (empty while GPU sampling is off).
-                  gpuDisplayIndex: GpuDisplayModeIndexOf(_config),
-                  pickedGpuIndex: _config.GpuDisplayIndex ?? 0,
-                  gpus: _sampling.LatestSnapshot?.Gpus,
-                  gpuDisplayChanged: OnGpuDisplayChanged,
-                // 任务栏显示 / 温度来源 / 温度单位 — the 温度来源 picker shares the same
-                // adapter list.
-                  gpuContentIndex: GpuTaskbarContentIndexOf(_config),
-                  pickedGpuTempIndex: _config.GpuTempIndex ?? -1,
-                  gpuTempUnitIndex: GpuTempUnitIndexOf(_config),
-                  gpuTaskbarContentChanged: OnGpuTaskbarContentChanged,
-                  netAdapterId: _config.NetAdapterId,
-                  netAdapterName: _config.NetAdapterName,
-                  adapters: EnumerateNetAdapters(),
-                  netAdapterChanged: OnNetAdapterChanged,
-                  publicIpLookupOn: _config.PublicIpEnabled != false,
-                  publicIpLookupChanged: OnPublicIpLookupChanged,
-                  clashEnabled: _config.ClashEnabled != false,
-                  clashApiAddress: _config.ClashApiAddress,
-                  clashApiSecret: _config.ClashApiSecret,
-                  clashApiChanged: OnClashApiChanged,
-                  updateCheckOn: _config.UpdateCheckEnabled == true,
-                  updateCheckChanged: OnUpdateCheckChanged,
-                  updateSourceIndex: UpdateSourceIndexOf(_config),
-                  updateSourceChanged: OnUpdateSourceChanged,
-                  checkUpdateNow: report => UpdateChecker.CheckNowAsync(_config, TrySaveConfig, report),
-                // The About page's live waveform reads the same latest snapshot.
-                  snapshotProvider: () => _sampling.LatestSnapshot);
+            _settings = new SettingsWindow(this);
             _settings.Closed += (s, e) =>
             {
                 _settings = null;
@@ -1619,7 +1534,7 @@ namespace task_monitor
                     {
                         fallback.Stop();
                         System.Windows.Media.CompositionTarget.Rendering -= onFrame;
-                        if (_settings != null) _settings.Opacity = 1;   // 同 B8：窗口可能已关闭
+                        if (_settings != null) _settings.Opacity = 1;   // 窗口可能已关闭（直接访问会空引用进崩溃上报）
                     };
                     fallback.Start();
                     System.Windows.Media.CompositionTarget.Rendering += onFrame;
@@ -1818,6 +1733,7 @@ namespace task_monitor
             TrySaveConfig();
             CloseDetail();
             _taskbars.SetCompactLayout(on);
+            RefreshTaskbarMenuState();
             _settings?.SyncCompactLayout(on);
         }
 
@@ -2008,6 +1924,7 @@ namespace task_monitor
             TrySaveConfig();
             CloseDetail();
             _taskbars.SetFloatingMode(on, _config.FloatingX, _config.FloatingY);
+            RefreshTaskbarMenuState();
             _settings?.SyncFloatingMode(on);
         }
 
@@ -2020,6 +1937,7 @@ namespace task_monitor
             _config.FloatingTopmost = on ? (bool?)null : false;
             TrySaveConfig();
             _taskbars.SetFloatingTopmost(on);
+            RefreshTaskbarMenuState();
             _settings?.SyncFloatingTopmost(on);
         }
 
@@ -2041,6 +1959,7 @@ namespace task_monitor
             _config.FloatingEdgeHide = on ? true : (bool?)null;
             TrySaveConfig();
             _taskbars.SetFloatingEdgeHide(on);
+            RefreshTaskbarMenuState();
             _settings?.SyncFloatingEdgeHide(on);
         }
 
@@ -2054,6 +1973,7 @@ namespace task_monitor
             _config.FloatingFullscreenHide = on ? (bool?)null : false;
             TrySaveConfig();
             _taskbars.SetFloatingFullscreenHide(on);
+            RefreshTaskbarMenuState();
             _settings?.SyncFloatingFullscreenHide(on);
         }
 
@@ -2470,18 +2390,7 @@ namespace task_monitor
             // floating form, so they grey out with the mode — the same rule as the settings
             // page's FloatingTopmostCard/FloatingEdgeHideCard. 紧凑模式 applies to both forms
             // and stays enabled. (Programmatic IsChecked sets don't fire Click.)
-            _taskbarMenu.Opened += (s, e) =>
-            {
-                bool isFloating = _config.FloatingMode == true;
-                _menuFloating.IsChecked = isFloating;
-                _menuFloatingTopmost.IsChecked = _config.FloatingTopmost != false;
-                _menuFloatingTopmost.IsEnabled = isFloating;
-                _menuFloatingEdgeHide.IsChecked = _config.FloatingEdgeHide == true;
-                _menuFloatingEdgeHide.IsEnabled = isFloating;
-                _menuFloatingFullscreenHide.IsChecked = _config.FloatingFullscreenHide != false;
-                _menuFloatingFullscreenHide.IsEnabled = isFloating;
-                _menuCompact.IsChecked = _config.CompactLayout == true;
-            };
+            _taskbarMenu.Opened += (s, e) => RefreshTaskbarMenuState();
 
             // There is no main window, so the menu needs an invisible host window to attach to.
             _menuHost = new Window

@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using System.Runtime.InteropServices;
 
@@ -16,15 +21,23 @@ namespace task_monitor
     }
 
     /// <summary>
-    /// Samples the live CPU frequency (turbo-aware: base frequency ×
-    /// <c>% Processor Performance</c>, the same source Task Manager uses) and the
-    /// boot uptime. Single-threaded like the other samplers (lives on the taskbar
-    /// STA thread); cheap enough to recompute per 1s tick.
+    /// Samples the live CPU frequency and boot uptime. Single-threaded like the other
+    /// samplers (lives on the taskbar STA thread); cheap enough to recompute per 1s tick.
+    ///
+    /// 官方文档口径：
+    ///   · CallNtPowerInformation(ProcessorInformation=11)：输出一个 PROCESSOR_POWER_INFORMATION
+    ///     数组（每个系统处理器一条）；MaxMhz = 最大标称时钟（MHz），作为基准频率。
+    ///     缓冲按全系统活动逻辑处理器数（GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)，失败回退
+    ///     GetSystemInfo）分配，覆盖 >64 逻辑处理器的多处理器组场景。
+    ///   · PDH `\Processor Information(_Total)\% Processor Performance`：睿频/降频后的实际性能
+    ///     相对标称的百分比（>100% = 睿频）；实时时钟 = 基准 MaxMhz × 百分比 / 100。
+    ///   · CStatus 按 Microsoft Learn《Checking Counter Data Status Codes》：VALID_DATA(0) 与
+    ///     NEW_DATA(1) 都有效（PdhStatusIsValid）；其余状态视为本拍无效。
     /// </summary>
     internal sealed class SystemSummarySampler
     {
-        private readonly int _logicalCores;
-        private readonly uint _baseMhz;         // nominal/base frequency (MaxMhz)
+        private readonly int _logicalCores;     // 全系统活动逻辑处理器数（跨处理器组）
+        private readonly uint _baseMhz;         // 标称/最大时钟（各逻辑处理器 MaxMhz 平均）
 
         // PDH query for % Processor Performance. The counter needs a delta between
         // two samples, so we open + seed it in the ctor; the first per-second read
@@ -34,10 +47,8 @@ namespace task_monitor
 
         public SystemSummarySampler()
         {
-            var sysInfo = new SystemInfo.SYSTEM_INFO();
-            SystemInfo.GetSystemInfo(ref sysInfo);
-            _logicalCores = (int)sysInfo.dwNumberOfProcessors;
-            if (_logicalCores <= 0) _logicalCores = 1;
+            uint logical = SystemInfo.GetLogicalProcessorCountAllGroups();
+            _logicalCores = logical > 0 && logical <= int.MaxValue ? (int)logical : 1;
 
             _baseMhz = QueryPowerMaxMhz();
 
@@ -66,6 +77,18 @@ namespace task_monitor
             };
         }
 
+        /// <summary>关闭构造时打开的 PDH 查询句柄（幂等）。成功路径原本从不关闭，每实例泄漏一个句柄；
+        /// 由 SystemSampler.Shutdown 调用。</summary>
+        public void Release()
+        {
+            if (_pdhQuery != IntPtr.Zero)
+            {
+                try { SystemInfo.PdhCloseQuery(_pdhQuery); } catch { }
+                _pdhQuery = IntPtr.Zero;
+                _perfCounter = IntPtr.Zero;
+            }
+        }
+
         // % Processor Performance is the ratio of actual cycles to nominal, so it
         // exceeds 100% under turbo boost: live MHz = base * pct / 100. This is the
         // PDH counter Task Manager reads (via PCW); the power API's CurrentMhz is
@@ -85,21 +108,23 @@ namespace task_monitor
             if (SystemInfo.PdhGetFormattedCounterValue(
                     _perfCounter, SystemInfo.PDH_FMT_DOUBLE, out _, out var val) != 0)
                 return -1;
-            return val.CStatus == 0 ? val.DoubleValue : -1;
+            return SystemInfo.PdhStatusIsValid(val.CStatus) ? val.DoubleValue : -1;
         }
 
-        // Base/nominal frequency: average MaxMhz across logical cores. Read once.
+        // Base/nominal frequency: average MaxMhz across logical processors. Read once.
         private uint QueryPowerMaxMhz()
         {
-            int elem = Marshal.SizeOf<SystemInfo.PROCESSOR_POWER_INFORMATION>();
-            int size = _logicalCores * elem;
-            IntPtr buf = Marshal.AllocHGlobal(size);
+            long bytes = (long)_logicalCores * Marshal.SizeOf<SystemInfo.PROCESSOR_POWER_INFORMATION>();
+            if (bytes <= 0 || bytes > int.MaxValue) return 0;
+
+            IntPtr buf = Marshal.AllocHGlobal((int)bytes);
             try
             {
                 if (SystemInfo.CallNtPowerInformation(
-                        SystemInfo.POWER_INFORMATION_PROCESSOR, IntPtr.Zero, 0, buf, size) != 0)
+                        SystemInfo.POWER_INFORMATION_PROCESSOR, IntPtr.Zero, 0, buf, (int)bytes) != 0)
                     return 0;
 
+                int elem = Marshal.SizeOf<SystemInfo.PROCESSOR_POWER_INFORMATION>();
                 double sum = 0;
                 int count = 0;
                 for (int i = 0; i < _logicalCores; i++)

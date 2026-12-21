@@ -1,20 +1,26 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 using FluentWpfCore.ScrollPhysics;
 
 namespace task_monitor
 {
     /// <summary>
-    /// 库默认手感的滚动物理，替换 FluentWpfCore 1.0.5 的 DefaultScrollPhysics。
-    /// 同为"目标距离指数趋近"模型，速率常量与库默认严格等价（推导见下方常量注释）。
+    /// 库默认手感的滚动物理（FluentWpfCore 1.0.5 时替换 DefaultScrollPhysics；升级 1.0.6 后继续沿用，
+    /// 手感常量不变）。同为"目标距离指数趋近"模型，速率常量与库默认严格等价（推导见下方常量注释）。
     /// 与库的两处分歧全是 bugfix，不改手感：
-    /// 1) 稳定态：库的 <see cref="IScrollPhysics.IsStable"/> 在精确模式下永假 —— 渲染
-    ///    循环退不出、页面卡死，症状与失效权衡见 <see cref="TouchDragScrollViewer"/>
-    ///    的类注释（那边是受害方，单一起源）。这里的修法：精确模式改为
-    ///    "剩余 &lt; StopDistance 且输入静默 &gt; PreciseIdleSeconds"才 stable ——
-    ///    流式 delta 持续到达时不会在帧间误停（误停 = StopRendering 里
-    ///    ScrollToVerticalOffset + transform 复位的顿挫 + hit-test 闪烁），
-    ///    手势/惯性结束后静默窗口到期即恢复 hit-test。
+    /// 1) 稳定态：1.0.5 库的 <see cref="IScrollPhysics.IsStable"/> 在精确模式下永假 —— 渲染
+    ///    循环退不出、页面卡死（症状与失效权衡见 <see cref="TouchDragScrollViewer"/>
+    ///    的类注释，那边是受害方，单一起源）。1.0.6 库里已修（低残留吸附后置 stable），
+    ///    本类仍走自己的实现：精确模式为"剩余 &lt; StopDistance 且输入静默 &gt; PreciseIdleSeconds"才 stable ——
+    ///    流式 delta 持续到达时不会在帧间误停（误停 = 每帧 ScrollToVerticalOffset + transform 复位，
+    ///    视觉顿挫）；手势/惯性结束后静默窗口到期即让渲染循环退出。
     /// 2) 越界累积：见 <see cref="Update"/> 的钳制注释。
+    /// 3) Reset()：1.0.6 起是 IScrollPhysics 的接口成员，SmoothScrollViewer.HandleScroll 在
+    ///    新手势（渲染循环未运行）开始时调用，清掉上一手势的残留剩余距离。
     /// </summary>
     public class SnappyScrollPhysics : IScrollPhysics
     {
@@ -45,6 +51,11 @@ namespace task_monitor
         {
             _isStable = false;
             _idleSeconds = 0;
+            // 反向拨轮先清掉原方向残余的剩余位移（2026-12-15 晚）：连续快速拨轮时 _remaining 可攒到
+            // 数百 DIP，若不清理，反过来拨要先"还清"上一方向的动量才回头（手感像顿一下）；
+            // 新方向的位移符号 = -delta（同 Update 里 _remaining -= delta 的方向）。
+            if (_remaining != 0 && Math.Sign(_remaining) != Math.Sign(-delta))
+                _remaining = 0;
             _remaining -= delta;
         }
 

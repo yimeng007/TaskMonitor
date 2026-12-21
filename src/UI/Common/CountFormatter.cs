@@ -1,3 +1,8 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+// 上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+// ─────────────────────────────────────────────────────────────────────────────
+
 using System;
 
 namespace task_monitor
@@ -18,7 +23,7 @@ namespace task_monitor
         {
             if (v < 0) return "—";
             if (v < FullLimit) return v.ToString("N0");
-            if (v < YiLimit) return (v / 10000.0).ToString("0.#") + " 万";
+            if (v < YiLimit - 500) return (v / 10000.0).ToString("0.#") + " 万";
             return (v / 100000000.0).ToString("0.##") + " 亿";
         }
     }

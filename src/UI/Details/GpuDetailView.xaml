@@ -108,7 +108,7 @@
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <TextBlock Text="温度：" FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
-                                       ToolTip="显卡核心温度，由驱动上报（DXCore；老卡走 NVML）" />
+                                       ToolTip="显卡核心温度，由驱动上报（DXCore；老卡按本卡走 NVML）" />
                                 <TextBlock Text="{Binding TemperatureText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
@@ -123,7 +123,7 @@
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="功耗：" FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" 
-                                       ToolTip="整卡功耗（NVML 读 N 卡）；A 卡与核显不显示" />
+                                       ToolTip="整卡功耗（NVML 按卡读取，含显存等电路；安培及更新架构为约 1 秒平均功耗）；A 卡与核显未接入" />
                                 <TextBlock Text="{Binding PowerText}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
@@ -134,7 +134,7 @@
                             </StackPanel>
                         </Grid>
 
-                        <!-- Row 2.6（2026-11-24 加）：风扇转速 | 显存带宽利用率（NVML） -->
+                        <!-- Row 2.6（2026-11-24 加）：风扇转速 | 显存活动（NVML） -->
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -142,15 +142,15 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <TextBlock Text="风扇：" FontSize="12"
-                                           ToolTip="风扇转速百分比。支持零风扇停转的显卡在空闲时会显示 0%（风扇不转属正常）"
+                                           ToolTip="风扇目标转速百分比（NVML 按卡读取，多风扇取最大值；可超过 100%）。支持零风扇停转的显卡空闲时显示 0% 属正常"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Text="{Binding FanText}" FontSize="12" />
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                <TextBlock Text="显存带宽：" FontSize="12"
-                                           ToolTip="显存控制器占用率，近似反映显存带宽使用情况；100% 说明可能受显存带宽限制"
+                                <TextBlock Text="显存活动：" FontSize="12"
+                                           ToolTip="NVML 显存利用率：采样周期内显存被读取或写入的时间占比（不是显存带宽百分比，也与显存容量占用无关）"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Text="{Binding MemUtilText}" FontSize="12" />
+                                <TextBlock Text="{Binding MemActivityText}" FontSize="12" />
                             </StackPanel>
                         </Grid>
                         <!-- Row 4/5: 专用 / 共享 GPU 内存。照任务管理器的形态：
@@ -195,7 +195,7 @@
         <!-- Per-process GPU list (PDH \GPU Engine(*)\Utilization Percentage — Task Manager's
              Processes-page GPU column; see ProcessGpuSampler). Ranked by GPU% (max over the
              process's engines), with the dominant engine name — Task Manager's 引擎 column. -->
-        <Border Background="Transparent" BorderThickness="0" Padding="0,4">
+        <Border x:Name="ProcessSection" Background="Transparent" BorderThickness="0" Padding="0,4">
             <ikw:SimpleStackPanel Spacing="6">
                 <!-- Header row: title left; 引擎 then 用量 right-aligned, matching the row
                      columns below. -->

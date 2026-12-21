@@ -1,3 +1,8 @@
+<!-- ─────────────────────────────────────────────────────────────────────────
+     TaskMonitor · 个人修改版（yimeng007/TaskMonitor）
+     上游：linesoft2/TaskMonitor（Apache-2.0）—— 本分支已作修改，改动见 CHANGELOG.md
+     ───────────────────────────────────────────────────────────────────────── -->
+
 <Application x:Class="task_monitor.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"

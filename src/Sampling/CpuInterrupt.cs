@@ -36,7 +36,7 @@ namespace task_monitor
                 if (SystemInfo.PdhOpenQueryW(IntPtr.Zero, IntPtr.Zero, out _query) != 0)
                 {
                     _query = IntPtr.Zero;
-                    return;                    // B7：失败不置 _init —— 下次调用再试一次
+                    return;                    // 失败不置 _init —— 下次调用再试一次
                 }
                 // 计数器路径有两套写法：新版是 Processor Information，老系统/精简系统只认 Processor。
                 // 先试前者，失败再退回后者（2026-11-30 实测某台 Win11 只有后者能加）。
@@ -61,7 +61,7 @@ namespace task_monitor
             }
         }
 
-        /// <summary>释放 PDH 查询（B14：原来只开不关）。</summary>
+        /// <summary>释放 PDH 查询（原来只开不关）。</summary>
         public static void Release()
         {
             try
@@ -73,6 +73,7 @@ namespace task_monitor
             _interrupt = IntPtr.Zero;
             _dpc = IntPtr.Zero;
             _init = false;      // 允许释放后重建
+            _failStreak = 0;    // 释放后新实例重新计数，不继承旧失败计数
         }
 
         /// <summary>读一次中断与 DPC 的百分比；读不到返回 false。</summary>
@@ -124,7 +125,8 @@ namespace task_monitor
                 ok = false;
                 return 0;
             }
-            if (val.CStatus != 0) { ok = false; return 0; }
+            // 官方《Checking Counter Data Status Codes》：VALID_DATA(0) 与 NEW_DATA(1) 均有效。
+            if (!SystemInfo.PdhStatusIsValid(val.CStatus)) { ok = false; return 0; }
             double v = val.DoubleValue;
             if (v < 0) { ok = false; return 0; }
             return v;

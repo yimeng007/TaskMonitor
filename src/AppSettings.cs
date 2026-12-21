@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
@@ -540,8 +541,7 @@ namespace task_monitor
             try
             {
                 File.WriteAllText(tmp, yaml);
-                if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null);
-                else File.Move(tmp, FilePath);
+                SwapIntoPlace(tmp, FilePath);
                 _lastSavedYaml = yaml;
             }
             catch
@@ -554,6 +554,37 @@ namespace task_monitor
             long writeMs = sw.ElapsedMilliseconds - serMs;
             if (serMs >= 5 || writeMs >= 5)
                 Logger.Debug($"设置保存偏慢：序列化 {serMs}ms + 写盘 {writeMs}ms（{yaml.Length} 字符）");
+        }
+
+        /// <summary>
+        /// 把写好的 tmp 原子换上正式文件名。
+        /// 目标文件被杀软实时扫描 / 搜索索引 / 备份工具短暂占住（对方没带 FILE_SHARE_DELETE）时，
+        /// ReplaceFile 报 ERROR_UNABLE_TO_REMOVE_REPLACED（1175 / 0x80070497，.NET 抛 IOException
+        /// 「无法删除要被替换的文件」）。微软《Best practices for writing files》对该错误码的处置是
+        /// 重试 —— 该失败下新旧文件都保持原名、内容完好，重调 Replace 即可。
+        /// 退避 20/40/80/160ms 最多 5 次；耗尽后照常抛出：调用方记 WARN，30 秒节拍的下一次保存
+        /// 再试（_lastSavedYaml 未更新），旧 settings.yaml 始终完好。
+        /// </summary>
+        private static void SwapIntoPlace(string tmp, string finalPath)
+        {
+            const int MaxAttempts = 5;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    // ignoreMetadataErrors 对应 REPLACEFILE_IGNORE_MERGE_ERRORS：属性/ACL 合并出错不拖垮整次替换
+                    if (File.Exists(finalPath)) File.Replace(tmp, finalPath, null, true);
+                    else File.Move(tmp, finalPath);
+                    if (attempt > 1)
+                        Logger.Debug($"设置保存：settings.yaml 被占用，第 {attempt - 1} 次重试后成功");
+                    return;
+                }
+                catch (Exception ex) when (attempt < MaxAttempts
+                    && (ex is IOException || ex is UnauthorizedAccessException))
+                {
+                    Thread.Sleep(20 << (attempt - 1));      // 20 / 40 / 80 / 160 ms
+                }
+            }
         }
     }
 }
